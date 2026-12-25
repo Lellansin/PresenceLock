@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PresenceLock — Smart Walk-Away Auto-Lock for macOS</title>
+  <meta name="description" content="Open-source macOS menu bar utility combining Bluetooth proximity and on-device Apple Vision to lock and sleep your displays when you walk away — even when Electron apps or AI agents hold NoDisplaySleepAssertion." />
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --surface: #131722;
+      --surface-2: #191f2e;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f3f5f9;
+      --muted: #98a2b3;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.14);
+      --orange: #f59e0b;
+      --code-bg: #0d111a;
+      --radius: 14px;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f7f9fc;
+        --surface: #ffffff;
+        --surface-2: #f1f5f9;
+        --border: rgba(15, 23, 42, 0.09);
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #2563eb;
+        --accent-soft: rgba(37, 99, 235, 0.10);
+        --green: #16a34a;
+        --green-soft: rgba(22, 163, 74, 0.10);
+        --code-bg: #0f172a;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 62px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--text);
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #2563eb, #22c55e);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 15px;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+    }
+
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    .hero {
+      padding: 84px 0 60px;
+      text-align: center;
+      position: relative;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      background: var(--green-soft);
+      color: var(--green);
+      border: 1px solid color-mix(in srgb, var(--green) 28%, transparent);
+      margin-bottom: 22px;
+    }
+
+    h1 {
+      font-size: clamp(34px, 5vw, 54px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      font-weight: 800;
+      max-width: 820px;
+      margin: 0 auto 20px;
+    }
+
+    .hero p {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--muted);
+      max-width: 680px;
+      margin: 0 auto 34px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 42px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 32%, transparent);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .pill-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .pill-strip span {
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    section {
+      padding: 46px 0;
+    }
+
+    .section-title {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 10px;
+    }
+
+    .section-sub {
+      color: var(--muted);
+      margin-bottom: 28px;
+      max-width: 720px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 16px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .card-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 19px;
+      margin-bottom: 14px;
+    }
+
+    .card h3 {
+      font-size: 17px;
+      margin-bottom: 8px;
+      font-weight: 650;
+    }
+
+    .card p {
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .flow-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 16px;
+    }
+
+    .flow-step {
+      padding: 14px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+
+    .step-num {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+
+    .flow-step h4 {
+      font-size: 15px;
+      margin-bottom: 6px;
+    }
+
+    .flow-step p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .code-card {
+      background: var(--code-bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .code-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    .copy-btn {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e2e8f0;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.15); }
+
+    pre {
+      padding: 18px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13.5px;
+      line-height: 1.65;
+    }
+
+    .comment { color: #64748b; }
+
+    .privacy-list {
+      list-style: none;
+      display: grid;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .privacy-list li {
+      font-size: 14px;
+      color: var(--muted);
+      padding-left: 22px;
+      position: relative;
+    }
+
+    .privacy-list li::before {
+      content: "✓";
+      position: absolute;
+      left: 0;
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 48px;
+      margin-top: 40px;
+      font-size: 13.5px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-icon">🛡</span>
+        <span>PresenceLock</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#how-it-works">How It Works</a>
+        <a href="#install">Quick Start</a>
+        <a href="#privacy">Privacy</a>
+        <a href="https://github.com/Lellansin/PresenceLock" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="badge">Native macOS Swift · Zero Dependencies · MIT Open Source</div>
+      <h1>Walk-Away Auto-Lock for macOS That Actually Works.</h1>
+      <p>
+        Combine silent <strong>Bluetooth proximity</strong> with low-frequency on-device <strong>Apple Vision</strong> fallback — and bypass lingering <code>NoDisplaySleepAssertion</code> locks held by Electron IDEs and AI coding agents.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#install">Install from Source</a>
+        <a class="btn btn-secondary" href="https://github.com/Lellansin/PresenceLock" target="_blank" rel="noopener">View on GitHub →</a>
+      </div>
+      <div class="pill-strip">
+        <span>macOS 13+ (Apple Silicon &amp; Intel)</span>
+        <span>Zero Camera LED on Bluetooth Trigger</span>
+        <span>100% Local Neural Engine Vision</span>
+        <span>Office Wi-Fi Geofencing</span>
+      </div>
+    </section>
+
+    <section id="features">
+      <h2 class="section-title">Why Build Another Screen Locker?</h2>
+      <p class="section-sub">
+        In open-plan offices, leaving an unlocked Mac is a security incident. Yet modern dev tools routinely hold power assertions that silently disable macOS auto-lock.
+      </p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-icon">📡</div>
+          <h3>3-Signal Fast Fusion (~4–6s)</h3>
+          <p>Combines HID active veto, 3-sample median Bluetooth RSSI (+6 dBm hysteresis), and an instant 2-shot Vision confirm on Bluetooth drop — fast when you leave, zero false locks when your phone is in your pocket.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">👁</div>
+          <h3>iOS Sleep &amp; Desk-Phone Safe</h3>
+          <p>Distinguishes sudden iOS BLE sleep silence from physical walk-away drops, and falls back to low-frequency Neural Engine Vision checks (40s/60s) if you leave your phone on the desk.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">⚡</div>
+          <h3>Force Sleep + Approach Wake</h3>
+          <p>Calls <code>SACLockScreenImmediate</code> and <code>pmset displaysleepnow</code> to override awake assertions, and safely wakes the lock screen (<code>caffeinate -u</code>) when you return — ready for Touch ID without ever storing passwords.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🏢</div>
+          <h3>Office Wi-Fi Geofence</h3>
+          <p>One-click capture of your office network fingerprint (802.1X, DHCP DNS, gateway IP) — works reliably even on modern macOS versions that redact Wi-Fi SSIDs.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🎥</div>
+          <h3>Video Call &amp; Continuity Safe</h3>
+          <p>Checks CoreMediaIO before touching the camera so meetings are never disturbed, and explicitly restricts capture to the built-in camera (never pinging iPhones).</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🔐</div>
+          <h3>Stable Local Signing</h3>
+          <p>Includes a one-command script to create a 10-year local code signing certificate in your login Keychain so macOS preserves Camera &amp; Bluetooth grants across rebuilds.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="how-it-works">
+      <h2 class="section-title">Smart Hybrid Flow</h2>
+      <p class="section-sub">
+        Pick from four modes in the native SwiftUI menu bar dashboard: <strong>Smart Hybrid</strong>, <strong>Bluetooth Only</strong>, <strong>Camera Only</strong>, or <strong>Dual Confirm</strong>.
+      </p>
+      <div class="flow-box">
+        <div class="flow-step">
+          <div class="step-num">Step 1 · Geofence</div>
+          <h4>Office Wi-Fi Check</h4>
+          <p>Enforces locking only on saved work Wi-Fi profiles (or everywhere if disabled). Stays dormant at home.</p>
+        </div>
+        <div class="flow-step">
+          <div class="step-num">Step 2 · Fast Fusion</div>
+          <h4>Bluetooth Drop + Confirm</h4>
+          <p>RSSI drops below -60 dBm while HID is idle &rarr; runs a rapid 2-shot Vision check (~4–6s lock, or 30s anti-blink cooldown if seated).</p>
+        </div>
+        <div class="flow-step">
+          <div class="step-num">Step 3 · Fallback</div>
+          <h4>Phone-on-Desk Guard</h4>
+          <p>Left your phone on the desk? After 40s idle, checks built-in camera every 20s; 2 empty checks at 60s &rarr; triggers lock.</p>
+        </div>
+        <div class="flow-step">
+          <div class="step-num">Step 4 · Lock &amp; Wake</div>
+          <h4>Sleep &amp; Approach Wake</h4>
+          <p>Locks session and sleeps all displays immediately; wakes the lock screen automatically when you return (&ge; -58 dBm) for Touch ID.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="install">
+      <h2 class="section-title">Quick Start</h2>
+      <p class="section-sub">
+        Compiles directly with Apple's built-in <code>swiftc</code> — no CocoaPods, no SwiftPM downloads, no Electron runtime.
+      </p>
+      <div class="code-card">
+        <div class="code-header">
+          <span>Terminal · macOS 13+</span>
+          <button class="copy-btn" onclick="copyInstall(this)">Copy</button>
+        </div>
+        <pre id="install-cmd"><span class="comment"># Clone the repository</span>
+git clone https://github.com/Lellansin/PresenceLock.git
+cd PresenceLock
+
+<span class="comment"># Optional (recommended): create a stable local signing cert so TCC permissions persist</span>
+./scripts/setup-signing-cert.sh
+
+<span class="comment"># Build, install to ~/Applications, and enable LaunchAgent auto-start</span>
+./scripts/install-launchagent.sh</pre>
+      </div>
+    </section>
+
+    <section id="privacy">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Privacy By Design</h3>
+          <p>A camera + Bluetooth utility should be small enough for any engineer to audit in 3 minutes.</p>
+          <ul class="privacy-list">
+            <li>Zero network calls, analytics, or external dependencies</li>
+            <li>Camera frames stay in RAM as <code>CVPixelBuffer</code> and are discarded immediately</li>
+            <li>Personal Wi-Fi &amp; device selections stored locally in <code>~/.config/presence-lock/config.json</code></li>
+            <li>Logs auto-rotate at 2 MB in <code>~/Library/Logs/PresenceLock/</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Clean Native Footprint</h3>
+          <p>Built exclusively on system macOS frameworks:</p>
+          <ul class="privacy-list">
+            <li><code>SwiftUI</code> &amp; <code>AppKit</code> — menu bar icon + native settings window</li>
+            <li><code>CoreBluetooth</code> — passive BLE scanning + paired RSSI polling</li>
+            <li><code>AVFoundation</code> &amp; <code>Vision</code> — Neural Engine face &amp; upper-body detection</li>
+            <li><code>CoreMediaIO</code> &amp; <code>CoreGraphics</code> — active call check &amp; HID idle timer</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <span>MIT License © 2026 Lellansin Huang</span>
+    <span>
+      <a href="https://github.com/Lellansin/PresenceLock" target="_blank" rel="noopener">Repository</a> ·
+      <a href="https://github.com/Lellansin/PresenceLock/issues" target="_blank" rel="noopener">Issues</a> ·
+      <a href="https://github.com/Lellansin/PresenceLock/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+    </span>
+  </footer>
+
+  <script>
+    function copyInstall(btn) {
+      const text = [
+        'git clone https://github.com/Lellansin/PresenceLock.git',
+        'cd PresenceLock',
+        './scripts/setup-signing-cert.sh',
+        './scripts/install-launchagent.sh'
+      ].join('\n');
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1800);
+      });
+    }
+  </script>
+</body>
+</html>
