@@ -1,0 +1,8 @@
+.DS_Store
+build/
+dist/
+*.p12
+*.pem
+*.key
+*.log
+config.json
