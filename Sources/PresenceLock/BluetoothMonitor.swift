@@ -21,6 +21,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate {
     private var devicesByKey: [String: BluetoothDeviceInfo] = [:]
     private var lastSystemPoll = Date.distantPast
     private var isPollingSystem = false
+    private var pendingForcedPoll = false
 
     private(set) var bleStatusText: String = "Initializing"
     var onUpdate: (([BluetoothDeviceInfo], String) -> Void)?
@@ -98,45 +99,72 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate {
         }
     }
 
-    func pollSystemPairedDevices(force: Bool = false) {
+    func pollSystemPairedDevices(force: Bool = false, minInterval: TimeInterval = 2.0) {
         queue.async { [weak self] in
             guard let self else { return }
             let now = Date()
-            if !force && (self.isPollingSystem || now.timeIntervalSince(self.lastSystemPoll) < 2.0) {
+            if self.isPollingSystem {
+                if force {
+                    self.pendingForcedPoll = true
+                } else {
+                    self.emitUpdate()
+                }
+                return
+            }
+            if !force && now.timeIntervalSince(self.lastSystemPoll) < minInterval {
                 self.emitUpdate()
                 return
             }
             self.isPollingSystem = true
+            self.pendingForcedPoll = false
             self.lastSystemPoll = now
+            let staleAfter = max(6.0, minInterval + 2.0)
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-            proc.arguments = ["SPBluetoothDataType", "-json"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                self.parseSystemBluetoothJSON(data, now: Date())
-            } catch {
-                Logger.shared.log("[BT] system_profiler failed: \(error.localizedDescription)")
-            }
+            // Execute system_profiler off the serial BT queue so CoreBluetooth callbacks are never blocked
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+                proc.arguments = ["SPBluetoothDataType", "-json"]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = Pipe()
+                var outputData: Data?
+                var runError: Error?
+                do {
+                    try proc.run()
+                    outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                } catch {
+                    runError = error
+                }
 
-            let staleCutoff = Date().addingTimeInterval(-60)
-            for (key, dev) in self.devicesByKey where dev.source == "BLE Scan" {
-                if let seen = dev.lastSeenAt, seen < staleCutoff {
-                    self.devicesByKey[key]?.rssi = nil
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    if let data = outputData {
+                        self.parseSystemBluetoothJSON(data, now: Date(), staleAfter: staleAfter)
+                    } else if let err = runError {
+                        Logger.shared.log("[BT] system_profiler failed: \(err.localizedDescription)")
+                    }
+
+                    let staleCutoff = Date().addingTimeInterval(-60)
+                    for (key, dev) in self.devicesByKey where dev.source == "BLE Scan" {
+                        if let seen = dev.lastSeenAt, seen < staleCutoff {
+                            self.devicesByKey[key]?.rssi = nil
+                        }
+                    }
+
+                    self.isPollingSystem = false
+                    self.emitUpdate()
+                    if self.pendingForcedPoll {
+                        self.pendingForcedPoll = false
+                        self.pollSystemPairedDevices(force: true, minInterval: minInterval)
+                    }
                 }
             }
-
-            self.isPollingSystem = false
-            self.emitUpdate()
         }
     }
 
-    private func parseSystemBluetoothJSON(_ data: Data, now: Date) {
+    private func parseSystemBluetoothJSON(_ data: Data, now: Date, staleAfter: TimeInterval) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["SPBluetoothDataType"] as? [[String: Any]],
               let controller = list.first else {
@@ -176,7 +204,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate {
                         existing.lastSeenAt = now
                     } else if connected {
                         existing.lastSeenAt = now
-                    } else if let seen = existing.lastSeenAt, now.timeIntervalSince(seen) > 6.0 {
+                    } else if let seen = existing.lastSeenAt, now.timeIntervalSince(seen) > staleAfter {
                         existing.rssi = nil
                     }
                     devicesByKey[key] = existing
