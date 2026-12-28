@@ -120,6 +120,8 @@ struct AppSettings: Codable, Equatable {
     var savedWifiProfiles: [WifiProfile] = []
     var sleepDisplayOnLock: Bool = true
     var wakeDisplayOnApproach: Bool = true
+    var softBlackoutBeforeLock: Bool = false
+    var softBlackoutMinutes: Double = 10.0
 
     // Camera presence detection (tuned to minimize green LED blinking)
     var cameraAbsentSeconds: Double = 60.0
@@ -145,6 +147,8 @@ struct AppSettings: Codable, Equatable {
         savedWifiProfiles = try c.decodeIfPresent([WifiProfile].self, forKey: .savedWifiProfiles) ?? []
         sleepDisplayOnLock = try c.decodeIfPresent(Bool.self, forKey: .sleepDisplayOnLock) ?? true
         wakeDisplayOnApproach = try c.decodeIfPresent(Bool.self, forKey: .wakeDisplayOnApproach) ?? true
+        softBlackoutBeforeLock = try c.decodeIfPresent(Bool.self, forKey: .softBlackoutBeforeLock) ?? false
+        softBlackoutMinutes = try c.decodeIfPresent(Double.self, forKey: .softBlackoutMinutes) ?? 10.0
         cameraAbsentSeconds = try c.decodeIfPresent(Double.self, forKey: .cameraAbsentSeconds) ?? 60.0
         idleBeforeCameraSeconds = try c.decodeIfPresent(Double.self, forKey: .idleBeforeCameraSeconds) ?? 40.0
         cameraCheckIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .cameraCheckIntervalSeconds) ?? 20.0

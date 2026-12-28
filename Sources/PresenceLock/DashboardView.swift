@@ -282,11 +282,24 @@ struct DashboardView: View {
     private var wifiGeofenceCard: some View {
         GroupBox(label: Label("Wi-Fi Geofence & Display Options", systemImage: "wifi.circle")) {
             VStack(alignment: .leading, spacing: 8) {
+                Toggle("Two-stage Bluetooth blackout: black out displays first (auto-restore on Bluetooth return), hard lock later", isOn: $controller.settings.softBlackoutBeforeLock)
+                    .disabled(controller.settings.mode == .cameraOnly)
+                if controller.settings.softBlackoutBeforeLock && controller.settings.mode != .cameraOnly {
+                    HStack {
+                        Text("Upgrade soft blackout to native hard lock after: \(Int(controller.settings.softBlackoutMinutes)) min")
+                            .font(.caption)
+                        Spacer()
+                    }
+                    Slider(value: $controller.settings.softBlackoutMinutes, in: 1 ... 20, step: 1)
+                    Text("Applies to Bluetooth-away triggers (phone-on-desk camera fallback always hard-locks directly). Any keyboard/mouse input while away immediately raises the native macOS Lock Screen before restoring brightness.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Divider()
+
                 Toggle("Force displays to sleep on lock (bypasses NoDisplaySleepAssertion)", isOn: $controller.settings.sleepDisplayOnLock)
                 Toggle("Wake display when returning nearby (no password stored; ready for Touch ID)", isOn: $controller.settings.wakeDisplayOnApproach)
-                Text("Event-driven 3-signal fusion: active keyboard/mouse vetoes locking; Bluetooth drop (< \(controller.settings.bluetoothRssiThreshold) dBm) triggers an immediate 2-shot camera confirm (2s apart -> ~4-6s lock; 30s anti-blink cooldown if seated).")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
 
                 Divider()
 

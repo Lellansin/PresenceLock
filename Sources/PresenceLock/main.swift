@@ -126,8 +126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.togglePause()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.cleanupBeforeExit()
+    }
+
     @objc private func quitClicked() {
         Logger.shared.log("[EXIT] Quit requested from menu bar")
+        controller.cleanupBeforeExit()
         NSApp.terminate(nil)
     }
 }

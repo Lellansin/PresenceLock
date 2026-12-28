@@ -45,6 +45,13 @@ final class PresenceController: ObservableObject {
 
     let detector = CameraPresenceDetector()
     let btMonitor = BluetoothMonitor()
+    let blackoutCtrl = DisplayBlackoutController()
+
+    @Published var isSoftBlackout: Bool = false
+    private var softBlackoutStartedAt: Date? = nil
+    private var lastBlackoutHidIdle: Double = 0
+    private var lastBlackoutReassertAt = Date.distantPast
+    private var blackoutGuardTimer: Timer?
 
     private var lastWifiCheck = Date.distantPast
     private var lastPresentAt = Date()
@@ -87,8 +94,9 @@ final class PresenceController: ObservableObject {
 
     func start() {
         Logger.shared.log(
-            "[START] PresenceLock started (mode=\(settings.mode.rawValue), btThr=\(settings.bluetoothRssiThreshold)dBm, btAway=\(Int(settings.bluetoothAwaySeconds))s, camIdle=\(Int(settings.idleBeforeCameraSeconds))s, camAbsent=\(Int(settings.cameraAbsentSeconds))s, wifiRestricted=\(settings.restrictToSavedWifi))"
+            "[START] PresenceLock started (mode=\(settings.mode.rawValue), softBlackout=\(settings.softBlackoutBeforeLock)/\(Int(settings.softBlackoutMinutes))m, btThr=\(settings.bluetoothRssiThreshold)dBm, btAway=\(Int(settings.bluetoothAwaySeconds))s, camIdle=\(Int(settings.idleBeforeCameraSeconds))s, camAbsent=\(Int(settings.cameraAbsentSeconds))s, wifiRestricted=\(settings.restrictToSavedWifi))"
         )
+        blackoutCtrl.recoverOnStartupIfNeeded()
         refreshCameraAuth(requestIfNotDetermined: true)
         refreshWifi(force: true)
         btMonitor.pollSystemPairedDevices(force: true)
@@ -340,6 +348,19 @@ final class PresenceController: ObservableObject {
             btObservedWeakSignal = false
             btObservedFarSignal = false
 
+            // Seamless restore when owner's Bluetooth returns during two-stage soft blackout
+            // (covers both strong RSSI readings and reconnected devices without fresh RSSI)
+            if isSoftBlackout {
+                let wakeThreshold = max(-58, settings.bluetoothRssiThreshold + 2)
+                if let rssi = bestSmoothedRssi {
+                    if rssi >= wakeThreshold {
+                        exitSoftBlackoutForOwnerReturn(deviceName: bestName, rssiLabel: "\(rssi)dBm")
+                    }
+                } else {
+                    exitSoftBlackoutForOwnerReturn(deviceName: bestName, rssiLabel: "connected")
+                }
+            }
+
             // Immediate approach wake-display when returning while screen is locked
             tryWakeDisplayOnApproach(deviceName: bestName, rssi: bestSmoothedRssi, now: now)
 
@@ -405,11 +426,156 @@ final class PresenceController: ObservableObject {
         }
     }
 
+    // MARK: - Two-Stage Soft Blackout -> Delayed Hard Lock & Intrusion Trap
+
+    func cleanupBeforeExit() {
+        if isSoftBlackout {
+            stopBlackoutGuardTimer()
+            isSoftBlackout = false
+            blackoutCtrl.restoreDisplays(reason: "app-exit")
+        }
+    }
+
+    private func handleBluetoothAwayAction(reason: String) {
+        if settings.softBlackoutBeforeLock {
+            enterSoftBlackout(reason: reason)
+        } else {
+            lastLockAt = Date()
+            lastPresentAt = Date()
+            lastBtNearAt = Date()
+            btObservedWeakSignal = false
+            btObservedFarSignal = false
+            btWasAwayWhileLocked = true
+            cameraEmptyCount = 0
+            overallStatusText = "Bluetooth away — locking screen"
+            onMenuRefresh?()
+            SystemHelper.lockScreen(sleepDisplay: settings.sleepDisplayOnLock, reason: reason)
+        }
+    }
+
+    private func enterSoftBlackout(reason: String) {
+        guard !isSoftBlackout, !SystemHelper.isScreenLocked() else { return }
+        let now = Date()
+        isSoftBlackout = true
+        softBlackoutStartedAt = now
+        lastBlackoutHidIdle = SystemHelper.hidIdleSeconds()
+        lastBlackoutReassertAt = now
+        btObservedWeakSignal = false
+        btObservedFarSignal = false
+        cameraEmptyCount = 0
+        overallStatusText = "Soft blackout active (hard lock in \(Int(settings.softBlackoutMinutes))m)"
+        blackoutCtrl.engageBlackout(reason: reason)
+        startBlackoutGuardTimer()
+        onMenuRefresh?()
+    }
+
+    private func exitSoftBlackoutForOwnerReturn(deviceName: String, rssiLabel: String) {
+        guard isSoftBlackout else { return }
+        stopBlackoutGuardTimer()
+        isSoftBlackout = false
+        softBlackoutStartedAt = nil
+        lastPresentAt = Date()
+        lastBtNearAt = Date()
+        cameraEmptyCount = 0
+        blackoutCtrl.restoreDisplays(reason: "owner-return(\(deviceName) \(rssiLabel))")
+        overallStatusText = "Bluetooth returned — displays restored"
+        onMenuRefresh?()
+    }
+
+    private func escalateSoftBlackoutToNativeLock(reason: String, sleepDisplay: Bool) {
+        guard isSoftBlackout else { return }
+        stopBlackoutGuardTimer()
+        isSoftBlackout = false
+        softBlackoutStartedAt = nil
+        lastLockAt = Date()
+        lastPresentAt = Date()
+        lastBtNearAt = Date()
+        btWasAwayWhileLocked = true
+        cameraEmptyCount = 0
+        overallStatusText = sleepDisplay
+            ? "Blackout timeout — hard locked"
+            : "Input detected while away — locked"
+        onMenuRefresh?()
+
+        // Engage macOS native Lock Screen FIRST while displays remain pitch black so the desktop
+        // never flashes; restore display brightness/gamma only after the lock screen is active.
+        SystemHelper.lockScreen(sleepDisplay: false, reason: reason)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.blackoutCtrl.restoreDisplays(reason: "post-lock(\(reason))")
+            if sleepDisplay {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+                    proc.arguments = ["displaysleepnow"]
+                    try? proc.run()
+                    proc.waitUntilExit()
+                    Logger.shared.log("[ACTION] pmset displaysleepnow exited with \(proc.terminationStatus)")
+                }
+            }
+        }
+    }
+
+    private func startBlackoutGuardTimer() {
+        stopBlackoutGuardTimer()
+        let t = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            self?.checkBlackoutGuard()
+        }
+        blackoutGuardTimer = t
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    private func stopBlackoutGuardTimer() {
+        blackoutGuardTimer?.invalidate()
+        blackoutGuardTimer = nil
+    }
+
+    private func checkBlackoutGuard() {
+        guard isSoftBlackout else {
+            stopBlackoutGuardTimer()
+            return
+        }
+
+        if SystemHelper.isScreenLocked() {
+            stopBlackoutGuardTimer()
+            isSoftBlackout = false
+            softBlackoutStartedAt = nil
+            blackoutCtrl.restoreDisplays(reason: "already-locked")
+            return
+        }
+
+        let now = Date()
+        let curIdle = SystemHelper.hidIdleSeconds()
+
+        // Intrusion lock trap: any keyboard/mouse input while owner's Bluetooth is still away
+        // immediately raises the native macOS Lock Screen without exposing the desktop.
+        let inputDetected = (curIdle < 1.5) || (curIdle + 0.5 < lastBlackoutHidIdle)
+        lastBlackoutHidIdle = curIdle
+        if inputDetected {
+            Logger.shared.log(String(format: "[BLACKOUT] HID input detected while Bluetooth away (idle=%.2fs); escalating to native lock screen", curIdle))
+            escalateSoftBlackoutToNativeLock(reason: "blackout-intrusion-input", sleepDisplay: false)
+            return
+        }
+
+        let elapsed = softBlackoutStartedAt.map { now.timeIntervalSince($0) } ?? 0
+        let hardLockSecs = max(60.0, settings.softBlackoutMinutes * 60.0)
+        if elapsed >= hardLockSecs {
+            Logger.shared.log(String(format: "[BLACKOUT] Soft blackout reached %.0fs limit; escalating to hard lock + display sleep", elapsed))
+            escalateSoftBlackoutToNativeLock(reason: "blackout-timeout(\(Int(elapsed))s)", sleepDisplay: settings.sleepDisplayOnLock)
+            return
+        }
+
+        if now.timeIntervalSince(lastBlackoutReassertAt) >= 3.0 {
+            blackoutCtrl.reassertBlackout()
+            lastBlackoutReassertAt = now
+        }
+    }
+
     /// Event-driven fast 2-shot camera confirmation (~4-6s total) triggered immediately on
     /// Bluetooth attenuation. Includes a 30s anti-blink cooldown when the user is confirmed seated.
     private func runFastBluetoothDropCameraConfirm(rssiNote: String, reasonTag: String) {
         let now = Date()
         guard !btSilenceVerifyInFlight,
+              !isSoftBlackout,
               cameraAuthorized,
               !paused,
               !SystemHelper.isScreenLocked(),
@@ -475,22 +641,14 @@ final class PresenceController: ObservableObject {
                                     self.overallStatusText = "Person present — lock cancelled"
                                 case .absent:
                                     if !self.paused
+                                        && !self.isSoftBlackout
                                         && !SystemHelper.isScreenLocked()
                                         && SystemHelper.hidIdleSeconds() >= self.settings.bluetoothMinHidIdleSeconds {
-                                        Logger.shared.log("[BT+CAMERA] Fast confirm #2 ABSENT (\(rssiNote)); locking immediately")
-                                        self.lastLockAt = Date()
-                                        self.lastPresentAt = Date()
-                                        self.lastBtNearAt = Date()
-                                        self.btObservedWeakSignal = false
-                                        self.btObservedFarSignal = false
-                                        self.btWasAwayWhileLocked = true
-                                        self.cameraEmptyCount = 0
-                                        self.cameraStatusText = "BT drop + 2x absent — locked"
-                                        self.overallStatusText = "Walk-away confirmed — locking screen"
-                                        SystemHelper.lockScreen(
-                                            sleepDisplay: self.settings.sleepDisplayOnLock,
-                                            reason: "\(reasonTag)+camera-2x-absent(\(rssiNote))"
-                                        )
+                                        Logger.shared.log("[BT+CAMERA] Fast confirm #2 ABSENT (\(rssiNote)); triggering Bluetooth away action")
+                                        self.cameraStatusText = self.settings.softBlackoutBeforeLock
+                                            ? "BT drop + 2x absent — soft blackout"
+                                            : "BT drop + 2x absent — locked"
+                                        self.handleBluetoothAwayAction(reason: "\(reasonTag)+camera-2x-absent(\(rssiNote))")
                                     }
                                 case .skipped(let reason):
                                     Logger.shared.log("[BT+CAMERA] Fast confirm #2 skipped: \(reason)")
@@ -527,12 +685,24 @@ final class PresenceController: ObservableObject {
         }
 
         if paused {
+            if isSoftBlackout {
+                stopBlackoutGuardTimer()
+                isSoftBlackout = false
+                softBlackoutStartedAt = nil
+                blackoutCtrl.restoreDisplays(reason: "paused")
+            }
             overallStatusText = "Paused"
             onMenuRefresh?()
             return
         }
 
         if settings.restrictToSavedWifi && !isWifiMatched {
+            if isSoftBlackout {
+                stopBlackoutGuardTimer()
+                isSoftBlackout = false
+                softBlackoutStartedAt = nil
+                blackoutCtrl.restoreDisplays(reason: "left-saved-wifi")
+            }
             lastPresentAt = Date()
             lastBtNearAt = Date()
             cameraEmptyCount = 0
@@ -540,6 +710,14 @@ final class PresenceController: ObservableObject {
             overallStatusText = settings.savedWifiProfiles.isEmpty
                 ? "Standby (add an office Wi-Fi profile first)"
                 : "Standby (outside saved Wi-Fi)"
+            onMenuRefresh?()
+            return
+        }
+
+        if isSoftBlackout {
+            let elapsed = softBlackoutStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            let remainMin = max(0, Int(ceil((settings.softBlackoutMinutes * 60.0 - elapsed) / 60.0)))
+            overallStatusText = "Soft blackout active (hard lock in ~\(remainMin)m)"
             onMenuRefresh?()
             return
         }
@@ -591,17 +769,7 @@ final class PresenceController: ObservableObject {
             if btObservedFarSignal {
                 if bluetoothAwaySeconds >= settings.bluetoothAwaySeconds
                     && (settings.mode == .smartHybrid || settings.mode == .bluetoothOnly) {
-                    lastLockAt = now
-                    lastPresentAt = now
-                    lastBtNearAt = now
-                    btObservedWeakSignal = false
-                    btObservedFarSignal = false
-                    btWasAwayWhileLocked = true
-                    cameraEmptyCount = 0
-                    overallStatusText = "Bluetooth far away — locking screen"
-                    onMenuRefresh?()
-                    SystemHelper.lockScreen(
-                        sleepDisplay: settings.sleepDisplayOnLock,
+                    handleBluetoothAwayAction(
                         reason: "bluetooth-far-away(\(Int(bluetoothAwaySeconds))s, min=\(minRssiSinceNear ?? -99)dBm)"
                     )
                     return
@@ -609,19 +777,7 @@ final class PresenceController: ObservableObject {
             } else if btObservedWeakSignal {
                 if (settings.mode == .bluetoothOnly || (settings.mode == .smartHybrid && !cameraAuthorized))
                     && bluetoothAwaySeconds >= settings.bluetoothAwaySeconds {
-                    lastLockAt = now
-                    lastPresentAt = now
-                    lastBtNearAt = now
-                    btObservedWeakSignal = false
-                    btObservedFarSignal = false
-                    btWasAwayWhileLocked = true
-                    cameraEmptyCount = 0
-                    overallStatusText = "Bluetooth away — locking screen"
-                    onMenuRefresh?()
-                    SystemHelper.lockScreen(
-                        sleepDisplay: settings.sleepDisplayOnLock,
-                        reason: "bluetooth-weak-away(\(Int(bluetoothAwaySeconds))s)"
-                    )
+                    handleBluetoothAwayAction(reason: "bluetooth-weak-away(\(Int(bluetoothAwaySeconds))s)")
                     return
                 }
             } else {
@@ -634,17 +790,7 @@ final class PresenceController: ObservableObject {
                 } else if settings.mode == .bluetoothOnly || (settings.mode == .smartHybrid && !cameraAuthorized) {
                     let silenceLockSeconds = max(45.0, settings.bluetoothAwaySeconds * 2.0)
                     if bluetoothAwaySeconds >= silenceLockSeconds {
-                        lastLockAt = now
-                        lastPresentAt = now
-                        lastBtNearAt = now
-                        btWasAwayWhileLocked = true
-                        cameraEmptyCount = 0
-                        overallStatusText = "Bluetooth signal lost — locking screen"
-                        onMenuRefresh?()
-                        SystemHelper.lockScreen(
-                            sleepDisplay: settings.sleepDisplayOnLock,
-                            reason: "bluetooth-silence-away(\(Int(bluetoothAwaySeconds))s)"
-                        )
+                        handleBluetoothAwayAction(reason: "bluetooth-silence-away(\(Int(bluetoothAwaySeconds))s)")
                         return
                     }
                 }
@@ -762,17 +908,24 @@ final class PresenceController: ObservableObject {
             }
 
             if camReady && btAllowsLock && !SystemHelper.isScreenLocked() {
-                lastLockAt = now
-                cameraEmptyCount = 0
-                lastPresentAt = now
-                if bluetoothIsNearby == false {
-                    btWasAwayWhileLocked = true
+                if settings.mode == .bothRequired
+                    && settings.softBlackoutBeforeLock
+                    && !settings.selectedBluetoothKeys.isEmpty
+                    && bluetoothIsNearby == false {
+                    handleBluetoothAwayAction(reason: "dual-confirm-absent(\(Int(cameraAbsentSeconds))s)")
+                } else {
+                    lastLockAt = now
+                    cameraEmptyCount = 0
+                    lastPresentAt = now
+                    if bluetoothIsNearby == false {
+                        btWasAwayWhileLocked = true
+                    }
+                    overallStatusText = "Absence timeout — locking screen"
+                    SystemHelper.lockScreen(
+                        sleepDisplay: settings.sleepDisplayOnLock,
+                        reason: "camera-absent(\(Int(cameraAbsentSeconds))s)"
+                    )
                 }
-                overallStatusText = "Absence timeout — locking screen"
-                SystemHelper.lockScreen(
-                    sleepDisplay: settings.sleepDisplayOnLock,
-                    reason: "camera-absent(\(Int(cameraAbsentSeconds))s)"
-                )
             }
 
         case .skipped(let reason):
