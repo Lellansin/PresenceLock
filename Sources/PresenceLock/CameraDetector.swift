@@ -19,12 +19,15 @@ final class CameraPresenceDetector: NSObject, AVCaptureVideoDataOutputSampleBuff
     private var isChecking = false
 
     private var frameCount = 0
+    private var analyzedSuccessFrames = 0
+    private var visionErrorCount = 0
     private var detectedDetail: String?
+    private var ignoredBackgroundSummary: String?
     private var semaphore: DispatchSemaphore?
     private var activeSession: AVCaptureSession?
 
     // Discard initial frames while auto-exposure settles, then inspect up to 3 frames.
-    private let warmupFrames = 5
+    private let warmupFrames = 3
     private let maxAnalyzedFrames = 3
 
     static func findBuiltInCamera() -> AVCaptureDevice? {
@@ -131,7 +134,10 @@ final class CameraPresenceDetector: NSObject, AVCaptureVideoDataOutputSampleBuff
 
             self.isChecking = true
             self.frameCount = 0
+            self.analyzedSuccessFrames = 0
+            self.visionErrorCount = 0
             self.detectedDetail = nil
+            self.ignoredBackgroundSummary = nil
             let sem = DispatchSemaphore(value: 0)
             self.semaphore = sem
 
@@ -176,13 +182,24 @@ final class CameraPresenceDetector: NSObject, AVCaptureVideoDataOutputSampleBuff
                     self.activeSession = nil
                     self.semaphore = nil
                     let detail = self.detectedDetail
+                    let ignored = self.ignoredBackgroundSummary
                     let frames = self.frameCount
+                    let analyzed = self.analyzedSuccessFrames
+                    let visionErrors = self.visionErrorCount
                     self.isChecking = false
                     if let detail {
                         completion(.present(detail))
                     } else if frames == 0 {
                         completion(.skipped("no frames captured (lid may be closed)"))
+                    } else if analyzed == 0 {
+                        let reason = visionErrors > 0
+                            ? "Vision analysis failed (\(visionErrors) error(s))"
+                            : "camera warmed up too slowly (only \(frames) warmup frame(s))"
+                        completion(.skipped(reason))
                     } else {
+                        if let ignored {
+                            Logger.shared.log("[CAMERA] Ignored distant/background detection: \(ignored)")
+                        }
                         completion(.absent)
                     }
                 }
@@ -202,10 +219,19 @@ final class CameraPresenceDetector: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        if let reason = detectPerson(in: pixelBuffer) {
-            detectedDetail = reason
-            semaphore?.signal()
-            return
+        do {
+            let outcome = try detectPerson(in: pixelBuffer)
+            analyzedSuccessFrames += 1
+            if let reason = outcome.detected {
+                detectedDetail = reason
+                semaphore?.signal()
+                return
+            }
+            if let ignored = outcome.ignored, ignoredBackgroundSummary == nil {
+                ignoredBackgroundSummary = ignored
+            }
+        } catch {
+            visionErrorCount += 1
         }
 
         if frameCount >= warmupFrames + maxAnalyzedFrames {
@@ -213,30 +239,54 @@ final class CameraPresenceDetector: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
     }
 
-    private func detectPerson(in pixelBuffer: CVPixelBuffer) -> String? {
+    private func detectPerson(in pixelBuffer: CVPixelBuffer) throws -> (detected: String?, ignored: String?) {
         let faceRequest = VNDetectFaceRectanglesRequest()
         let humanRequest = VNDetectHumanRectanglesRequest()
         humanRequest.upperBodyOnly = true
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        do {
-            try handler.perform([faceRequest, humanRequest])
-        } catch {
-            return nil
+        try handler.perform([faceRequest, humanRequest])
+
+        var ignoredNote: String? = nil
+
+        // Foreground face filter: a seated desk user's face spans >= ~7.5% width x 9.5% height;
+        // open-office colleagues seated behind the chair are much smaller in frame.
+        if let faces = faceRequest.results, !faces.isEmpty {
+            let sortedFaces = faces.filter { $0.confidence >= 0.45 }.sorted { $0.confidence > $1.confidence }
+            for face in sortedFaces {
+                let b = face.boundingBox
+                let wPct = Int((b.width * 100).rounded())
+                let hPct = Int((b.height * 100).rounded())
+                if b.width >= 0.075 && b.height >= 0.095 {
+                    return (String(format: "face %.2f (%d%%x%d%%)", face.confidence, wPct, hPct), nil)
+                } else if ignoredNote == nil {
+                    ignoredNote = String(format: "distant-face %.2f (%d%%x%d%%)", face.confidence, wPct, hPct)
+                }
+            }
         }
 
-        if let faces = faceRequest.results, !faces.isEmpty {
-            let best = faces.map(\.confidence).max() ?? 0
-            if best >= 0.45 {
-                return String(format: "face %.2f", best)
-            }
-        }
+        // Foreground upper-body filter: prevents distant colleagues behind you or chair backs
+        // from registering as the desk occupant when no foreground face is visible.
         if let humans = humanRequest.results, !humans.isEmpty {
-            let best = humans.map(\.confidence).max() ?? 0
-            if best >= 0.50 {
-                return String(format: "person %.2f", best)
+            let sortedHumans = humans.filter { $0.confidence >= 0.50 }.sorted { $0.confidence > $1.confidence }
+            for human in sortedHumans {
+                let b = human.boundingBox
+                let area = b.width * b.height
+                let wPct = Int((b.width * 100).rounded())
+                let hPct = Int((b.height * 100).rounded())
+                let isForeground = human.confidence >= 0.60
+                    && b.width >= 0.34
+                    && b.height >= 0.40
+                    && area >= 0.16
+                    && b.midX >= 0.15
+                    && b.midX <= 0.85
+                if isForeground {
+                    return (String(format: "person %.2f (%d%%x%d%%)", human.confidence, wPct, hPct), nil)
+                } else if ignoredNote == nil {
+                    ignoredNote = String(format: "distant-person %.2f (%d%%x%d%% cx=%.2f)", human.confidence, wPct, hPct, b.midX)
+                }
             }
         }
-        return nil
+        return (nil, ignoredNote)
     }
 }
