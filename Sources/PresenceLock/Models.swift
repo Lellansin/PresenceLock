@@ -132,10 +132,10 @@ struct AppSettings: Codable, Equatable {
     // Bluetooth proximity detection
     var selectedBluetoothKeys: [String] = []
     var bluetoothRssiThreshold: Int = -60
-    var bluetoothFarRssiThreshold: Int = -76
-    var bluetoothHysteresisDb: Int = 6
-    var bluetoothAwaySeconds: Double = 8.0
-    var bluetoothMinHidIdleSeconds: Double = 3.0
+    var bluetoothFarRssiThreshold: Int = -82
+    var bluetoothHysteresisDb: Int = 4
+    var bluetoothAwaySeconds: Double = 5.0
+    var bluetoothMinHidIdleSeconds: Double = 2.0
 
     init() {}
 
@@ -155,10 +155,10 @@ struct AppSettings: Codable, Equatable {
         cameraRequiredEmptyChecks = try c.decodeIfPresent(Int.self, forKey: .cameraRequiredEmptyChecks) ?? 2
         selectedBluetoothKeys = try c.decodeIfPresent([String].self, forKey: .selectedBluetoothKeys) ?? []
         bluetoothRssiThreshold = try c.decodeIfPresent(Int.self, forKey: .bluetoothRssiThreshold) ?? -60
-        bluetoothFarRssiThreshold = try c.decodeIfPresent(Int.self, forKey: .bluetoothFarRssiThreshold) ?? -76
-        bluetoothHysteresisDb = try c.decodeIfPresent(Int.self, forKey: .bluetoothHysteresisDb) ?? 6
-        bluetoothAwaySeconds = try c.decodeIfPresent(Double.self, forKey: .bluetoothAwaySeconds) ?? 8.0
-        bluetoothMinHidIdleSeconds = try c.decodeIfPresent(Double.self, forKey: .bluetoothMinHidIdleSeconds) ?? 3.0
+        bluetoothFarRssiThreshold = try c.decodeIfPresent(Int.self, forKey: .bluetoothFarRssiThreshold) ?? -82
+        bluetoothHysteresisDb = try c.decodeIfPresent(Int.self, forKey: .bluetoothHysteresisDb) ?? 4
+        bluetoothAwaySeconds = try c.decodeIfPresent(Double.self, forKey: .bluetoothAwaySeconds) ?? 5.0
+        bluetoothMinHidIdleSeconds = try c.decodeIfPresent(Double.self, forKey: .bluetoothMinHidIdleSeconds) ?? 2.0
     }
 
     static let configDirURL: URL = {

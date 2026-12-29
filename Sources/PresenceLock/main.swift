@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupMenuBar()
         controller.onMenuRefresh = { [weak self] in self?.refreshMenuItems() }
+        controller.isDashboardVisible = { [weak self] in self?.settingsWindow?.isVisible == true }
         controller.start()
 
         if CommandLine.arguments.contains("--open-ui") {

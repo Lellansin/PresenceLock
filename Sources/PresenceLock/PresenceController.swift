@@ -52,6 +52,8 @@ final class PresenceController: ObservableObject {
     private var lastBlackoutHidIdle: Double = 0
     private var lastBlackoutReassertAt = Date.distantPast
     private var blackoutGuardTimer: Timer?
+    private var currentBtPollInterval: TimeInterval = 2.0
+    var isDashboardVisible: (() -> Bool)?
 
     private var lastWifiCheck = Date.distantPast
     private var lastPresentAt = Date()
@@ -70,6 +72,8 @@ final class PresenceController: ObservableObject {
     private var btWasAwayWhileLocked: Bool = false
     private var lastWakeAt = Date.distantPast
     private var lastBtVerifyPresentAt = Date.distantPast
+    private var lastBtVerifyPresentRssi: Int? = nil
+    private var lastBtVerifyPresentWasFace: Bool = false
     private var btSilenceVerifyInFlight: Bool = false
     private var timer: Timer?
 
@@ -101,7 +105,7 @@ final class PresenceController: ObservableObject {
         refreshWifi(force: true)
         btMonitor.pollSystemPairedDevices(force: true)
 
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
         }
         if let timer {
@@ -293,11 +297,19 @@ final class PresenceController: ObservableObject {
         var newestNearSeen: Date? = nil
 
         for dev in bluetoothDevices where selected.contains(dev.key) {
-            let isFresh = dev.lastSeenAt.map { now.timeIntervalSince($0) <= 8.0 } ?? false
+            let freshnessWindow = max(8.0, currentBtPollInterval + 4.0)
+            let isFresh = dev.lastSeenAt.map { now.timeIntervalSince($0) <= freshnessWindow } ?? false
             if let raw = dev.rssi, isFresh {
                 var history = btRssiSamples[dev.key] ?? []
-                history.append(raw)
-                if history.count > 3 { history.removeFirst(history.count - 3) }
+                let prevRaw = history.last
+                // Fast-drop bypass: on a sharp drop below threshold (e.g. standing up),
+                // don't let 2 older desk readings delay the 3-sample median by extra poll cycles.
+                if raw < effectiveThreshold, let prev = prevRaw, (prev - raw >= 10 || raw <= settings.bluetoothFarRssiThreshold) {
+                    history = [raw]
+                } else {
+                    history.append(raw)
+                    if history.count > 3 { history.removeFirst(history.count - 3) }
+                }
                 btRssiSamples[dev.key] = history
                 let sorted = history.sorted()
                 let smoothed = sorted[sorted.count / 2]
@@ -343,6 +355,13 @@ final class PresenceController: ObservableObject {
                 lastBtLogAt = now
                 lastBtLoggedRssi = s
             }
+            // Clear the 30s anti-blink camera cooldown only once signal reaches strong desk strength (>= -48 dBm),
+            // preventing repeated camera flashes when a pocketed phone hovers around -54..-65 dBm.
+            if let s = bestSmoothedRssi, s >= -48 {
+                lastBtVerifyPresentAt = .distantPast
+                lastBtVerifyPresentRssi = nil
+                lastBtVerifyPresentWasFace = false
+            }
             lastBtLoggedNear = true
             minRssiSinceNear = bestRawRssi
             btObservedWeakSignal = false
@@ -378,13 +397,12 @@ final class PresenceController: ObservableObject {
             bluetoothIsNearby = false
             bluetoothAwaySeconds = max(0, now.timeIntervalSince(lastBtNearAt))
             if let smoothed = bestSmoothedRssi {
-                // Concrete weak-RSSI observation confirms attenuation; <= far threshold skips camera confirm
+                // Concrete weak-RSSI observation confirms attenuation;
+                // only treat as deep-far while CURRENT smoothed RSSI stays <= far threshold
                 btObservedWeakSignal = true
-                if smoothed <= settings.bluetoothFarRssiThreshold {
-                    btObservedFarSignal = true
-                }
+                btObservedFarSignal = (smoothed <= settings.bluetoothFarRssiThreshold)
             }
-            let awayLogInterval: TimeInterval = isScreenLocked ? 60.0 : 5.0
+            let awayLogInterval: TimeInterval = (isScreenLocked || isSoftBlackout) ? 60.0 : 5.0
             if lastBtLoggedNear != false || now.timeIntervalSince(lastBtLogAt) >= awayLogInterval {
                 let rssiStr = bestSmoothedRssi.map { "smooth=\($0) raw=\(bestRawRssi ?? $0) dBm" } ?? "no-signal"
                 Logger.shared.log(
@@ -422,6 +440,20 @@ final class PresenceController: ObservableObject {
                     format: "BLE sleep silence (%.0fs / %.0fs verify)",
                     bluetoothAwaySeconds, waitSecs
                 )
+            }
+
+            // Event-driven fast launch: trigger fast camera confirmation directly on RSSI drop
+            // without waiting for the next timer tick.
+            if settings.mode == .smartHybrid
+                && cameraAuthorized
+                && btObservedWeakSignal
+                && !isSoftBlackout
+                && !paused
+                && (!settings.restrictToSavedWifi || isWifiMatched)
+                && !SystemHelper.isScreenLocked()
+                && SystemHelper.hidIdleSeconds() >= settings.bluetoothMinHidIdleSeconds {
+                let rssiNote = bestSmoothedRssi.map { "\($0)dBm" } ?? "no-signal"
+                runFastBluetoothDropCameraConfirm(rssiNote: rssiNote, reasonTag: "bt-drop")
             }
         }
     }
@@ -574,19 +606,31 @@ final class PresenceController: ObservableObject {
     /// Bluetooth attenuation. Includes a 30s anti-blink cooldown when the user is confirmed seated.
     private func runFastBluetoothDropCameraConfirm(rssiNote: String, reasonTag: String) {
         let now = Date()
+        let sincePresent = now.timeIntervalSince(lastBtVerifyPresentAt)
+        // If check #1 caught the user mid-standup (e.g. body at -65 dBm) and RSSI keeps dropping
+        // significantly (>= 7 dBm further, or vanishes to no-signal) >= 4s later, break the 30s
+        // cooldown early to re-verify instead of waiting 30s.
+        let furtherDropBypass: Bool = {
+            guard sincePresent >= 4.0, let prevRssi = lastBtVerifyPresentRssi else { return false }
+            if let curRssi = bestSelectedRssi {
+                return (prevRssi - curRssi) >= 7
+            }
+            return btObservedWeakSignal
+        }()
         guard !btSilenceVerifyInFlight,
               !isSoftBlackout,
               cameraAuthorized,
               !paused,
               !SystemHelper.isScreenLocked(),
               now.timeIntervalSince(lastLockAt) >= 15.0,
-              now.timeIntervalSince(lastBtVerifyPresentAt) >= 30.0,
+              (sincePresent >= 30.0 || furtherDropBypass),
               SystemHelper.hidIdleSeconds() >= settings.bluetoothMinHidIdleSeconds else {
             return
         }
 
         btSilenceVerifyInFlight = true
-        Logger.shared.log("[BT+CAMERA] Fast confirm #1 triggered (\(reasonTag), \(rssiNote))")
+        let bypassTag = furtherDropBypass && sincePresent < 30.0 ? ", cooldown-break" : ""
+        Logger.shared.log("[BT+CAMERA] Fast confirm #1 triggered (\(reasonTag), \(rssiNote)\(bypassTag))")
         overallStatusText = "Bluetooth drop — verifying via camera..."
         onMenuRefresh?()
 
@@ -597,30 +641,54 @@ final class PresenceController: ObservableObject {
                 case .present(let detail):
                     self.btSilenceVerifyInFlight = false
                     self.lastBtVerifyPresentAt = Date()
+                    self.lastBtVerifyPresentRssi = self.bestSelectedRssi
+                    self.lastBtVerifyPresentWasFace = detail.hasPrefix("face")
                     self.lastBtNearAt = Date()
                     self.lastPresentAt = Date()
                     self.bluetoothAwaySeconds = 0
-                    self.btObservedWeakSignal = false
                     self.btObservedFarSignal = false
-                    Logger.shared.log("[BT+CAMERA] Fast confirm #1 PRESENT (\(detail)); suppressing lock (30s cooldown)")
+                    Logger.shared.log("[BT+CAMERA] Fast confirm #1 PRESENT (\(detail)); suppressing lock (30s cooldown, baseRssi=\(self.lastBtVerifyPresentRssi.map { "\($0)dBm" } ?? "none"))")
                     self.cameraStatusText = "Present (\(detail)) — 30s cooldown"
                     self.overallStatusText = "Weak BT · Person present"
                     self.onMenuRefresh?()
 
                 case .absent:
-                    Logger.shared.log("[BT+CAMERA] Fast confirm #1 ABSENT; re-checking in 2s...")
-                    self.cameraStatusText = "Empty #1 — confirming in 2s..."
-                    self.overallStatusText = "Nobody detected — confirming in 2s..."
+                    // In reversible soft-blackout mode, a strong Bluetooth drop (<= -70 dBm)
+                    // or complete signal loss after weak RSSI confirms departure after check #1 (~0.5s).
+                    let deepDrop = self.bestSelectedRssi.map { $0 <= -70 } ?? self.btObservedWeakSignal
+                    if self.settings.softBlackoutBeforeLock && deepDrop {
+                        self.btSilenceVerifyInFlight = false
+                        if !self.paused
+                            && !self.isSoftBlackout
+                            && (!self.settings.restrictToSavedWifi || self.isWifiMatched)
+                            && self.bluetoothIsNearby == false
+                            && !SystemHelper.isScreenLocked()
+                            && SystemHelper.hidIdleSeconds() >= self.settings.bluetoothMinHidIdleSeconds {
+                            Logger.shared.log("[BT+CAMERA] Fast confirm #1 ABSENT with deep BT drop (\(rssiNote)); engaging soft blackout immediately")
+                            self.cameraStatusText = "Deep BT drop + absent — blackout engaged"
+                            self.handleBluetoothAwayAction(reason: "\(reasonTag)+camera-1x-absent(\(rssiNote))")
+                        } else {
+                            Logger.shared.log("[BT+CAMERA] Fast confirm #1 action cancelled (state changed during capture)")
+                        }
+                        self.onMenuRefresh?()
+                        return
+                    }
+
+                    let confirmGap: TimeInterval = self.settings.softBlackoutBeforeLock ? 1.0 : 1.5
+                    Logger.shared.log(String(format: "[BT+CAMERA] Fast confirm #1 ABSENT; re-checking in %.1fs...", confirmGap))
+                    self.cameraStatusText = String(format: "Empty #1 — confirming in %.1fs...", confirmGap)
+                    self.overallStatusText = String(format: "Nobody detected — confirming in %.1fs...", confirmGap)
                     self.onMenuRefresh?()
 
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + confirmGap) { [weak self] in
                         guard let self else { return }
                         if self.paused
+                            || (self.settings.restrictToSavedWifi && !self.isWifiMatched)
                             || SystemHelper.isScreenLocked()
                             || SystemHelper.hidIdleSeconds() < self.settings.bluetoothMinHidIdleSeconds
                             || self.bluetoothIsNearby == true {
                             self.btSilenceVerifyInFlight = false
-                            Logger.shared.log("[BT+CAMERA] Fast confirm #2 cancelled (user active or Bluetooth returned)")
+                            Logger.shared.log("[BT+CAMERA] Fast confirm #2 cancelled (user active, Bluetooth returned, or Wi-Fi changed)")
                             return
                         }
 
@@ -631,17 +699,20 @@ final class PresenceController: ObservableObject {
                                 switch secondResult {
                                 case .present(let detail):
                                     self.lastBtVerifyPresentAt = Date()
+                                    self.lastBtVerifyPresentRssi = self.bestSelectedRssi
+                                    self.lastBtVerifyPresentWasFace = detail.hasPrefix("face")
                                     self.lastBtNearAt = Date()
                                     self.lastPresentAt = Date()
                                     self.bluetoothAwaySeconds = 0
-                                    self.btObservedWeakSignal = false
                                     self.btObservedFarSignal = false
-                                    Logger.shared.log("[BT+CAMERA] Fast confirm #2 PRESENT (\(detail)); cancelling lock (30s cooldown)")
+                                    Logger.shared.log("[BT+CAMERA] Fast confirm #2 PRESENT (\(detail)); cancelling lock (30s cooldown, baseRssi=\(self.lastBtVerifyPresentRssi.map { "\($0)dBm" } ?? "none"))")
                                     self.cameraStatusText = "Confirm #2 present (\(detail)) — 30s cooldown"
                                     self.overallStatusText = "Person present — lock cancelled"
                                 case .absent:
                                     if !self.paused
                                         && !self.isSoftBlackout
+                                        && (!self.settings.restrictToSavedWifi || self.isWifiMatched)
+                                        && self.bluetoothIsNearby == false
                                         && !SystemHelper.isScreenLocked()
                                         && SystemHelper.hidIdleSeconds() >= self.settings.bluetoothMinHidIdleSeconds {
                                         Logger.shared.log("[BT+CAMERA] Fast confirm #2 ABSENT (\(rssiNote)); triggering Bluetooth away action")
@@ -649,6 +720,8 @@ final class PresenceController: ObservableObject {
                                             ? "BT drop + 2x absent — soft blackout"
                                             : "BT drop + 2x absent — locked"
                                         self.handleBluetoothAwayAction(reason: "\(reasonTag)+camera-2x-absent(\(rssiNote))")
+                                    } else {
+                                        Logger.shared.log("[BT+CAMERA] Fast confirm #2 action cancelled (state changed during capture)")
                                     }
                                 case .skipped(let reason):
                                     Logger.shared.log("[BT+CAMERA] Fast confirm #2 skipped: \(reason)")
@@ -674,13 +747,47 @@ final class PresenceController: ObservableObject {
         }
     }
 
+    /// 3-gear adaptive Bluetooth polling cadence:
+    /// - 1.0s (Turbo): Bluetooth signal degraded/away OR soft blackout active (rapid blackout & return restore)
+    /// - 1.5s (Alert): settings window open, user stopped typing/mousing, or RSSI in warning zone (< threshold + 5 dB)
+    /// - 5.0s (Locked): screen locked with approach-wake enabled (60s if disabled)
+    /// - 10.0s (Eco): user actively typing/mousing with strong desk signal
+    /// - 30.0s (Standby): paused or outside saved Wi-Fi networks
+    private func desiredBluetoothPollInterval() -> TimeInterval {
+        if paused || (settings.restrictToSavedWifi && !isWifiMatched) {
+            return 30.0
+        }
+        if isSoftBlackout {
+            return 1.0
+        }
+        if isScreenLocked {
+            return settings.wakeDisplayOnApproach ? 5.0 : 60.0
+        }
+        if bluetoothIsNearby == false {
+            return 1.0
+        }
+        if isDashboardVisible?() == true {
+            return 1.5
+        }
+        if let rssi = bestSelectedRssi, rssi < settings.bluetoothRssiThreshold + 5 {
+            return 1.5
+        }
+        let activeCutoff = max(2.0, settings.bluetoothMinHidIdleSeconds)
+        if hidIdleSeconds < activeCutoff {
+            return 10.0
+        }
+        return 1.5
+    }
+
     private func tick() {
         refreshWifi(force: false)
         isScreenLocked = SystemHelper.isScreenLocked()
         hidIdleSeconds = SystemHelper.hidIdleSeconds()
 
         if settings.mode != .cameraOnly {
-            btMonitor.pollSystemPairedDevices(force: false)
+            let pollInterval = desiredBluetoothPollInterval()
+            currentBtPollInterval = pollInterval
+            btMonitor.pollSystemPairedDevices(force: false, minInterval: pollInterval)
             evaluateBluetoothPresence()
         }
 
@@ -750,7 +857,11 @@ final class PresenceController: ObservableObject {
             return
         }
 
-        // HID active veto: never lock or open camera while keyboard/mouse is active
+        // HID active veto: never lock, open camera, or accumulate stale BT away debt while typing/mousing
+        if hidIdleSeconds < settings.bluetoothMinHidIdleSeconds {
+            lastBtNearAt = now
+            bluetoothAwaySeconds = 0
+        }
         if hidIdleSeconds < min(settings.idleBeforeCameraSeconds, settings.bluetoothMinHidIdleSeconds) {
             let lastHid = now.addingTimeInterval(-hidIdleSeconds)
             if lastHid > lastPresentAt { lastPresentAt = lastHid }
@@ -764,10 +875,22 @@ final class PresenceController: ObservableObject {
             if settings.mode == .smartHybrid && cameraAuthorized && btObservedWeakSignal {
                 let rssiNote = bestSelectedRssi.map { "\($0)dBm" } ?? "no-signal"
                 runFastBluetoothDropCameraConfirm(rssiNote: rssiNote, reasonTag: "bt-drop")
+                // Wait for the in-flight camera confirmation rather than firing BT-far fallback on the same tick
+                if btSilenceVerifyInFlight {
+                    onMenuRefresh?()
+                    return
+                }
             }
 
             if btObservedFarSignal {
-                if bluetoothAwaySeconds >= settings.bluetoothAwaySeconds
+                // Deep out-of-room fallback (<= -82 dBm): only honor the 30s camera cooldown when
+                // a foreground face was explicitly confirmed; body-only detections must not block
+                // deep walk-away blackout.
+                let recentlyVerifiedPresent = (settings.mode == .smartHybrid && cameraAuthorized)
+                    && lastBtVerifyPresentWasFace
+                    && (now.timeIntervalSince(lastBtVerifyPresentAt) < 30.0)
+                if !recentlyVerifiedPresent
+                    && bluetoothAwaySeconds >= settings.bluetoothAwaySeconds
                     && (settings.mode == .smartHybrid || settings.mode == .bluetoothOnly) {
                     handleBluetoothAwayAction(
                         reason: "bluetooth-far-away(\(Int(bluetoothAwaySeconds))s, min=\(minRssiSinceNear ?? -99)dBm)"
@@ -866,6 +989,9 @@ final class PresenceController: ObservableObject {
     }
 
     private func handleCameraResult(_ result: PresenceCheckResult) {
+        if paused || isSoftBlackout || (settings.restrictToSavedWifi && !isWifiMatched) {
+            return
+        }
         let now = Date()
         hidIdleSeconds = SystemHelper.hidIdleSeconds()
         if hidIdleSeconds < settings.idleBeforeCameraSeconds {
@@ -893,6 +1019,18 @@ final class PresenceController: ObservableObject {
             Logger.shared.log(
                 String(format: "[CAMERA] Absent #%d (absent=%.1fs / %.0fs)", cameraEmptyCount, cameraAbsentSeconds, settings.cameraAbsentSeconds)
             )
+            // Cross-channel fusion: if regular camera check sees nobody while Bluetooth is ALSO away,
+            // trigger Bluetooth away action immediately instead of waiting for the 60s camera-only timeout.
+            if settings.mode == .smartHybrid
+                && !isSoftBlackout
+                && !SystemHelper.isScreenLocked()
+                && bluetoothIsNearby == false
+                && btObservedWeakSignal
+                && SystemHelper.hidIdleSeconds() >= settings.bluetoothMinHidIdleSeconds {
+                Logger.shared.log("[BT+CAMERA] Regular camera check confirmed ABSENT while BT away; triggering immediately")
+                handleBluetoothAwayAction(reason: "camera-absent+bt-away(\(Int(bluetoothAwaySeconds))s)")
+                return
+            }
             let remain = max(0, Int(ceil(settings.cameraAbsentSeconds - cameraAbsentSeconds)))
             cameraStatusText = "Nobody detected (check #\(cameraEmptyCount))"
             overallStatusText = "Nobody detected — locking in \(remain)s"
