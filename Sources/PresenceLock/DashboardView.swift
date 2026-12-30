@@ -290,7 +290,7 @@ struct DashboardView: View {
                             .font(.caption)
                         Spacer()
                     }
-                    Slider(value: $controller.settings.softBlackoutMinutes, in: 1 ... 20, step: 1)
+                    Slider(value: $controller.settings.softBlackoutMinutes, in: 1 ... 120, step: 1)
                     Text("Applies to Bluetooth-away triggers (phone-on-desk camera fallback always hard-locks directly). Any keyboard/mouse input while away immediately raises the native macOS Lock Screen before restoring brightness.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
