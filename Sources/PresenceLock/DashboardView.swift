@@ -161,11 +161,9 @@ struct DashboardView: View {
             Spacer()
 
             VStack(spacing: 8) {
-                languageTogglePill
-
                 Divider()
                     .opacity(0.5)
-                    .padding(.vertical, 2)
+                    .padding(.bottom, 4)
 
                 Button {
                     controller.togglePause()
@@ -203,37 +201,44 @@ struct DashboardView: View {
     }
 
     private var languageTogglePill: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(systemName: "globe")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(.secondary)
+                .padding(.leading, 7)
 
-            HStack(spacing: 2) {
+            HStack(spacing: 1) {
                 ForEach(AppLanguage.allCases) { option in
                     let isSelected = (lang == option)
                     Button {
-                        controller.settings.language = option
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            controller.settings.language = option
+                        }
                     } label: {
                         Text(option.shortLabel)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
                             .foregroundColor(isSelected ? .primary : .secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 3.5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
                             .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(isSelected ? Color(NSColor.controlBackgroundColor) : Color.clear)
+                                Capsule()
+                                    .fill(isSelected ? Color.primary.opacity(0.14) : Color.clear)
                             )
-                            .contentShape(Rectangle())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
-            )
         }
+        .background(
+            Capsule()
+                .fill(Color(NSColor.controlBackgroundColor).opacity(0.55))
+        )
+        .overlay(
+            Capsule()
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
         .help(t("Switch interface language (English / 简体中文)", "切换界面语言（English / 简体中文）"))
     }
 
@@ -424,7 +429,7 @@ struct DashboardView: View {
                         ? (controller.bestSelectedRssi.map { "\($0) dBm" } ?? t("Nearby", "在附近"))
                         : (controller.bluetoothIsNearby == false ? t("Away", "已远离") : t("Unset", "未选设备")),
                     caption: controller.bluetoothIsNearby == true
-                        ? t("Within desk range · Configure", "在工位范围内 · 点击配置")
+                        ? t("Within desk range", "在工位范围内")
                         : (controller.bluetoothIsNearby == false ? t("Signal attenuated", "信号衰减 / 离席") : t("Select in Sensors", "点击勾选随身设备")),
                     tint: controller.bluetoothIsNearby == true ? .green : (controller.bluetoothIsNearby == false ? .orange : .secondary),
                     action: { withAnimation(.easeInOut(duration: 0.14)) { selectedTab = .sensors } }
@@ -447,7 +452,7 @@ struct DashboardView: View {
                     icon: "wifi",
                     label: t("Network", "网络范围"),
                     value: controller.wifiDisplayName,
-                    caption: "\(localizedWifiRuleReason) · \(t("Configure", "点击配置"))",
+                    caption: localizedWifiRuleReason,
                     tint: controller.isWifiAllowed ? .green : .orange,
                     action: { withAnimation(.easeInOut(duration: 0.14)) { selectedTab = .network } }
                 )
@@ -465,6 +470,12 @@ struct DashboardView: View {
                     }
                 }
             }
+
+            HStack {
+                Spacer()
+                languageTogglePill
+            }
+            .padding(.top, 2)
         }
     }
 
