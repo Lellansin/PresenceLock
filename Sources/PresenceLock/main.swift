@@ -8,7 +8,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = PresenceController()
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
+    private var openMenuItem: NSMenuItem!
+    private var testCamMenuItem: NSMenuItem!
+    private var lockNowMenuItem: NSMenuItem!
     private var pauseMenuItem: NSMenuItem!
+    private var quitMenuItem: NSMenuItem!
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -58,14 +62,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let openItem = NSMenuItem(title: "Open Settings & Monitor…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         openItem.target = self
+        openMenuItem = openItem
         menu.addItem(openItem)
 
         let testCamItem = NSMenuItem(title: "Test Camera Detection", action: #selector(testCameraClicked), keyEquivalent: "")
         testCamItem.target = self
+        testCamMenuItem = testCamItem
         menu.addItem(testCamItem)
 
         let lockNowItem = NSMenuItem(title: "Lock & Sleep Displays Now", action: #selector(lockNowClicked), keyEquivalent: "")
         lockNowItem.target = self
+        lockNowMenuItem = lockNowItem
         menu.addItem(lockNowItem)
 
         menu.addItem(.separator())
@@ -76,9 +83,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let quitItem = NSMenuItem(title: "Quit PresenceLock", action: #selector(quitClicked), keyEquivalent: "q")
         quitItem.target = self
+        quitMenuItem = quitItem
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+        refreshMenuItems()
     }
 
     private func updateStatusIcon() {
@@ -93,8 +102,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenuItems() {
-        statusMenuItem?.title = "Status: \(controller.overallStatusText)"
-        pauseMenuItem?.title = controller.paused ? "Resume Monitoring" : "Pause Monitoring"
+        let lang = controller.settings.language
+        statusMenuItem?.title = "\(lang.text("Status", "状态")): \(controller.overallStatusText)"
+        openMenuItem?.title = lang.text("Open Settings & Monitor…", "打开配置界面…")
+        testCamMenuItem?.title = lang.text("Test Camera Detection", "立即测试摄像头检测")
+        lockNowMenuItem?.title = lang.text("Lock & Sleep Displays Now", "立即锁屏并息屏")
+        pauseMenuItem?.title = controller.paused
+            ? lang.text("Resume Monitoring", "恢复监控")
+            : lang.text("Pause Monitoring", "暂停监控")
+        quitMenuItem?.title = lang.text("Quit PresenceLock", "退出 PresenceLock")
         updateStatusIcon()
     }
 
@@ -104,13 +120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let window = NSWindow(contentViewController: hosting)
             window.title = "PresenceLock"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 600, height: 760))
+            window.titlebarAppearsTransparent = true
+            window.setContentSize(NSSize(width: 740, height: 540))
+            window.minSize = NSSize(width: 700, height: 500)
             window.center()
             window.isReleasedWhenClosed = false
             settingsWindow = window
         }
         controller.refreshBluetoothNow()
         controller.refreshWifi(force: true)
+        controller.refreshPreferredWifiNetworks()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }

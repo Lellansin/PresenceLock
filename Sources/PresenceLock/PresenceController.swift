@@ -10,7 +10,16 @@ final class PresenceController: ObservableObject {
         didSet {
             if settings != oldValue {
                 settings.save()
-                resetTimersOnConfigChange()
+                var strippedNew = settings
+                var strippedOld = oldValue
+                strippedNew.language = .en
+                strippedOld.language = .en
+                if strippedNew == strippedOld {
+                    refreshLocalizedState()
+                    onMenuRefresh?()
+                } else {
+                    resetTimersOnConfigChange()
+                }
             }
         }
     }
@@ -24,7 +33,11 @@ final class PresenceController: ObservableObject {
         dhcpDnsServers: [],
         routers: []
     )
-    @Published var isWifiMatched: Bool = true
+    @Published var isWifiAllowed: Bool = true
+    @Published var wifiDisplayName: String = "Checking..."
+    @Published var wifiRuleReason: String = "Checking..."
+    @Published var preferredWifiNetworks: [String] = []
+    @Published var locationAuthorized: Bool = false
     @Published var hidIdleSeconds: Double = 0
     @Published var isScreenLocked: Bool = false
 
@@ -46,9 +59,14 @@ final class PresenceController: ObservableObject {
     let detector = CameraPresenceDetector()
     let btMonitor = BluetoothMonitor()
     let blackoutCtrl = DisplayBlackoutController()
+    let locationAuth = LocationAuthorizer()
 
     @Published var isSoftBlackout: Bool = false
     private var softBlackoutStartedAt: Date? = nil
+    private var blackoutIntrusionGraceUntil = Date.distantPast
+    private var blackoutTriggeredByLidClose: Bool = false
+    private var btWentAwayDuringLidBlackout: Bool = false
+    private var lastLidClosed: Bool? = nil
     private var lastBlackoutHidIdle: Double = 0
     private var lastBlackoutReassertAt = Date.distantPast
     private var blackoutGuardTimer: Timer?
@@ -94,15 +112,24 @@ final class PresenceController: ObservableObject {
             self.bleStatusText = bleStatus
             self.evaluateBluetoothPresence()
         }
+        locationAuthorized = locationAuth.isAuthorized
+        locationAuth.onStatusChange = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.locationAuthorized = self.locationAuth.isAuthorized
+                self.refreshWifi(force: true)
+            }
+        }
     }
 
     func start() {
         Logger.shared.log(
-            "[START] PresenceLock started (mode=\(settings.mode.rawValue), softBlackout=\(settings.softBlackoutBeforeLock)/\(Int(settings.softBlackoutMinutes))m, btThr=\(settings.bluetoothRssiThreshold)dBm, btAway=\(Int(settings.bluetoothAwaySeconds))s, camIdle=\(Int(settings.idleBeforeCameraSeconds))s, camAbsent=\(Int(settings.cameraAbsentSeconds))s, wifiRestricted=\(settings.restrictToSavedWifi))"
+            "[START] PresenceLock started (mode=\(settings.mode.rawValue), wifiPolicy=\(settings.wifiPolicy.rawValue)/\(settings.savedWifiProfiles.count), softBlackout=\(settings.softBlackoutBeforeLock)/\(Int(settings.softBlackoutMinutes))m, btThr=\(settings.bluetoothRssiThreshold)dBm, btAway=\(Int(settings.bluetoothAwaySeconds))s, camIdle=\(Int(settings.idleBeforeCameraSeconds))s, camAbsent=\(Int(settings.cameraAbsentSeconds))s)"
         )
         blackoutCtrl.recoverOnStartupIfNeeded()
         refreshCameraAuth(requestIfNotDetermined: true)
         refreshWifi(force: true)
+        refreshPreferredWifiNetworks()
         btMonitor.pollSystemPairedDevices(force: true)
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -113,12 +140,48 @@ final class PresenceController: ObservableObject {
         }
     }
 
+    private func tr(_ en: String, _ zh: String) -> String {
+        settings.language.text(en, zh)
+    }
+
+    private func refreshLocalizedState() {
+        refreshWifi(force: true)
+        evaluateBluetoothPresence()
+        if paused {
+            overallStatusText = tr("Paused", "已暂停")
+        } else if !isWifiAllowed {
+            overallStatusText = wifiRuleReason
+        } else if isSoftBlackout {
+            let elapsed = softBlackoutStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            let remainMin = max(0, Int(ceil((settings.softBlackoutMinutes * 60.0 - elapsed) / 60.0)))
+            overallStatusText = tr(
+                "Soft blackout active (hard lock in ~\(remainMin)m)",
+                "软黑屏保护中（约 \(remainMin) 分钟后转真锁屏）"
+            )
+        } else if isScreenLocked {
+            overallStatusText = tr("Screen locked", "屏幕已锁定")
+        } else {
+            overallStatusText = (bluetoothIsNearby == true)
+                ? tr("Active · Bluetooth nearby", "使用中 · 蓝牙在附近")
+                : tr("Active (keyboard/mouse)", "使用中（键鼠活跃）")
+        }
+        if cameraAuthorized {
+            cameraStatusText = tr(
+                "Authorized (checks after \(Int(settings.idleBeforeCameraSeconds))s idle)",
+                "已授权（空闲满 \(Int(settings.idleBeforeCameraSeconds))s 后检测）"
+            )
+        }
+    }
+
     func refreshCameraAuth(requestIfNotDetermined: Bool) {
         let auth = AVCaptureDevice.authorizationStatus(for: .video)
         switch auth {
         case .authorized:
             cameraAuthorized = true
-            cameraStatusText = "Authorized (checks after \(Int(settings.idleBeforeCameraSeconds))s idle)"
+            cameraStatusText = tr(
+                "Authorized (checks after \(Int(settings.idleBeforeCameraSeconds))s idle)",
+                "已授权（空闲满 \(Int(settings.idleBeforeCameraSeconds))s 后检测）"
+            )
         case .notDetermined:
             cameraAuthorized = false
             if requestIfNotDetermined {
@@ -127,14 +190,20 @@ final class PresenceController: ObservableObject {
                 AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                     Logger.shared.log("[CAMERA] Permission result: \(granted)")
                     DispatchQueue.main.async {
-                        self?.cameraAuthorized = granted
-                        self?.cameraStatusText = granted ? "Authorized (idle)" : "Camera permission denied"
+                        guard let self else { return }
+                        self.cameraAuthorized = granted
+                        self.cameraStatusText = granted
+                            ? self.tr("Authorized (idle)", "已授权（待机）")
+                            : self.tr("Camera permission denied", "未授权摄像头权限")
                     }
                 }
             }
         default:
             cameraAuthorized = false
-            cameraStatusText = "Unauthorized (enable in System Settings > Privacy & Security > Camera)"
+            cameraStatusText = tr(
+                "Unauthorized (enable in System Settings > Privacy & Security > Camera)",
+                "未授权（请在系统设置 → 隐私与安全性 → 相机中开启）"
+            )
         }
     }
 
@@ -144,20 +213,93 @@ final class PresenceController: ObservableObject {
         lastWifiCheck = now
 
         let snapshot = SystemHelper.inspectWifi(interface: settings.wifiInterface)
-        let matched = computeWifiMatch(snapshot)
-        if matched != isWifiMatched || snapshot.displaySummary != currentWifi.displaySummary || force {
+        let (allowed, displayName, reason) = evaluateWifiPolicy(snapshot)
+        if allowed != isWifiAllowed || displayName != wifiDisplayName || force {
             Logger.shared.log(
-                "[WIFI] active=\(snapshot.isWifiActive) summary=\(snapshot.displaySummary) matched=\(matched) restricted=\(settings.restrictToSavedWifi)"
+                "[WIFI] active=\(snapshot.isWifiActive) summary=\(snapshot.displaySummary) allowed=\(allowed) policy=\(settings.wifiPolicy.rawValue) reason=\(reason)"
             )
         }
         currentWifi = snapshot
-        isWifiMatched = matched
+        isWifiAllowed = allowed
+        wifiDisplayName = displayName
+        wifiRuleReason = reason
     }
 
-    private func computeWifiMatch(_ snapshot: WifiSnapshot) -> Bool {
-        guard settings.restrictToSavedWifi else { return true }
-        guard !settings.savedWifiProfiles.isEmpty else { return false }
-        return settings.savedWifiProfiles.contains { snapshot.matches($0) }
+    private func evaluateWifiPolicy(_ snapshot: WifiSnapshot) -> (Bool, String, String) {
+        let matchedProfile = settings.savedWifiProfiles.first { snapshot.matches($0) }
+        let activeName = matchedProfile?.label ?? snapshot.displaySummary
+
+        switch settings.wifiPolicy {
+        case .allNetworks:
+            if !snapshot.isWifiActive && settings.pauseWhenNoWifi {
+                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby while offline", "断网自动待机"))
+            }
+            return (true, activeName, snapshot.isWifiActive ? tr("Active on all networks", "所有网络模式 · 已生效") : tr("Offline protection active", "离线保护中"))
+
+        case .allowSelected:
+            if !snapshot.isWifiActive {
+                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby (Wi-Fi disconnected)", "未连接 Wi-Fi，自动待机"))
+            }
+            if settings.savedWifiProfiles.isEmpty {
+                return (false, activeName, tr("Select at least one Wi-Fi network", "请先勾选生效 Wi-Fi"))
+            }
+            if let hit = matchedProfile {
+                return (true, hit.label, tr("Matched allowlisted Wi-Fi", "已命中生效 Wi-Fi"))
+            }
+            return (false, activeName, tr("Standby (outside selected Wi-Fi)", "不在生效 Wi-Fi 列表，已待机"))
+
+        case .excludeSelected:
+            if !snapshot.isWifiActive {
+                return (!settings.pauseWhenNoWifi, tr("Wi-Fi inactive", "未连接 Wi-Fi"), settings.pauseWhenNoWifi ? tr("Standby while offline", "断网自动待机") : tr("Offline protection active", "离线保护中"))
+            }
+            if let excluded = matchedProfile {
+                return (false, excluded.label, tr("Standby (trusted Wi-Fi excluded)", "命中安全 Wi-Fi，自动待机"))
+            }
+            return (true, activeName, tr("Protected (not excluded)", "非排除网络 · 已生效"))
+        }
+    }
+
+    func refreshPreferredWifiNetworks() {
+        let iface = settings.wifiInterface
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let names = SystemHelper.listPreferredWifiNetworks(interface: iface)
+            DispatchQueue.main.async {
+                self?.preferredWifiNetworks = names
+            }
+        }
+    }
+
+    func isHistoricalWifiSelected(_ ssid: String) -> Bool {
+        settings.savedWifiProfiles.contains {
+            ($0.ssid?.caseInsensitiveCompare(ssid) == .orderedSame)
+                || ($0.label.caseInsensitiveCompare(ssid) == .orderedSame)
+        }
+    }
+
+    func toggleHistoricalWifi(_ ssid: String) {
+        if let idx = settings.savedWifiProfiles.firstIndex(where: {
+            ($0.ssid?.caseInsensitiveCompare(ssid) == .orderedSame)
+                || ($0.label.caseInsensitiveCompare(ssid) == .orderedSame)
+        }) {
+            settings.savedWifiProfiles.remove(at: idx)
+        } else if currentWifi.isWifiActive,
+                  let liveSSID = currentWifi.ssid,
+                  liveSSID.caseInsensitiveCompare(ssid) == .orderedSame {
+            settings.savedWifiProfiles.append(currentWifi.toProfile(label: ssid, ssidOverride: ssid))
+        } else {
+            settings.savedWifiProfiles.append(
+                WifiProfile(
+                    id: UUID().uuidString,
+                    label: ssid,
+                    ssid: ssid,
+                    security: "",
+                    requireEnterprise8021X: false,
+                    dhcpDnsServers: [],
+                    routers: []
+                )
+            )
+        }
+        refreshWifi(force: true)
     }
 
     func saveCurrentWifiProfile(customLabel: String? = nil) {
@@ -168,13 +310,22 @@ final class PresenceController: ObservableObject {
         }
         let trimmed = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = (trimmed?.isEmpty == false) ? trimmed : nil
-        let profile = currentWifi.toProfile(label: label)
 
-        // Avoid duplicate fingerprint entries
-        if !settings.savedWifiProfiles.contains(where: { currentWifi.matches($0) }) {
+        if let liveSSID = currentWifi.ssid,
+           let idx = settings.savedWifiProfiles.firstIndex(where: { $0.ssid?.caseInsensitiveCompare(liveSSID) == .orderedSame }) {
+            let enriched = currentWifi.toProfile(label: label ?? settings.savedWifiProfiles[idx].label, ssidOverride: liveSSID)
+            settings.savedWifiProfiles[idx] = enriched
+        } else if let label,
+                  let idx = settings.savedWifiProfiles.firstIndex(where: { $0.label.caseInsensitiveCompare(label) == .orderedSame }) {
+            let enriched = currentWifi.toProfile(label: label, ssidOverride: settings.savedWifiProfiles[idx].ssid ?? label)
+            settings.savedWifiProfiles[idx] = enriched
+        } else if !settings.savedWifiProfiles.contains(where: { currentWifi.matches($0) }) {
+            let profile = currentWifi.toProfile(label: label)
             settings.savedWifiProfiles.append(profile)
-            settings.restrictToSavedWifi = true
-            Logger.shared.log("[WIFI] Saved office Wi-Fi profile: \(profile.label) (\(profile.summaryDescription))")
+            Logger.shared.log("[WIFI] Saved Wi-Fi profile: \(profile.label) (\(profile.summaryDescription))")
+        }
+        if settings.wifiPolicy == .allNetworks {
+            settings.wifiPolicy = .allowSelected
         }
         refreshWifi(force: true)
     }
@@ -182,6 +333,10 @@ final class PresenceController: ObservableObject {
     func removeWifiProfile(id: String) {
         settings.savedWifiProfiles.removeAll { $0.id == id }
         refreshWifi(force: true)
+    }
+
+    func requestLocationForWifiSSID() {
+        locationAuth.requestAccess()
     }
 
     func refreshBluetoothNow() {
@@ -250,7 +405,10 @@ final class PresenceController: ObservableObject {
         btObservedWeakSignal = false
         btObservedFarSignal = false
         btRssiSamples.removeAll()
-        isWifiMatched = computeWifiMatch(currentWifi)
+        let (allowed, displayName, reason) = evaluateWifiPolicy(currentWifi)
+        isWifiAllowed = allowed
+        wifiDisplayName = displayName
+        wifiRuleReason = reason
         evaluateBluetoothPresence()
         onMenuRefresh?()
     }
@@ -279,7 +437,7 @@ final class PresenceController: ObservableObject {
             bluetoothIsNearby = nil
             bestSelectedRssi = nil
             bluetoothAwaySeconds = 0
-            bluetoothSummaryText = "No companion devices selected"
+            bluetoothSummaryText = tr("No companion devices selected", "未勾选随身设备")
             return
         }
 
@@ -368,8 +526,10 @@ final class PresenceController: ObservableObject {
             btObservedFarSignal = false
 
             // Seamless restore when owner's Bluetooth returns during two-stage soft blackout
-            // (covers both strong RSSI readings and reconnected devices without fresh RSSI)
-            if isSoftBlackout {
+            // (covers both strong RSSI readings and reconnected devices without fresh RSSI).
+            // For lid-close blackout, require Bluetooth to have gone away first (or the lid to re-open)
+            // so closing the lid while your phone is on the desk does not immediately bounce back on.
+            if isSoftBlackout && (!blackoutTriggeredByLidClose || btWentAwayDuringLidBlackout) {
                 let wakeThreshold = max(-58, settings.bluetoothRssiThreshold + 2)
                 if let rssi = bestSmoothedRssi {
                     if rssi >= wakeThreshold {
@@ -389,12 +549,15 @@ final class PresenceController: ObservableObject {
             bluetoothIsNearby = true
             bluetoothAwaySeconds = 0
             if let r = bestSmoothedRssi {
-                bluetoothSummaryText = "Nearby (\(bestName) \(r) dBm)"
+                bluetoothSummaryText = tr("Nearby (\(bestName) \(r) dBm)", "在附近（\(bestName) \(r) dBm）")
             } else {
-                bluetoothSummaryText = "Connected (\(bestName))"
+                bluetoothSummaryText = tr("Connected (\(bestName))", "已连接（\(bestName)）")
             }
         } else {
             bluetoothIsNearby = false
+            if isSoftBlackout && blackoutTriggeredByLidClose {
+                btWentAwayDuringLidBlackout = true
+            }
             bluetoothAwaySeconds = max(0, now.timeIntervalSince(lastBtNearAt))
             if let smoothed = bestSmoothedRssi {
                 // Concrete weak-RSSI observation confirms attenuation;
@@ -423,22 +586,22 @@ final class PresenceController: ObservableObject {
             lastBtLoggedNear = false
 
             if let r = bestSmoothedRssi {
-                bluetoothSummaryText = String(
-                    format: "Weak signal (%@ %d dBm < %d · %.0fs / %.0fs)",
-                    bestName, r, settings.bluetoothRssiThreshold, bluetoothAwaySeconds, settings.bluetoothAwaySeconds
+                bluetoothSummaryText = tr(
+                    String(format: "Weak signal (%@ %d dBm < %d · %.0fs / %.0fs)", bestName, r, settings.bluetoothRssiThreshold, bluetoothAwaySeconds, settings.bluetoothAwaySeconds),
+                    String(format: "信号弱（%@ %d dBm < %d · %.0fs / %.0fs）", bestName, r, settings.bluetoothRssiThreshold, bluetoothAwaySeconds, settings.bluetoothAwaySeconds)
                 )
             } else if btObservedWeakSignal {
-                bluetoothSummaryText = String(
-                    format: "Out of range (%.0fs / %.0fs)",
-                    bluetoothAwaySeconds, settings.bluetoothAwaySeconds
+                bluetoothSummaryText = tr(
+                    String(format: "Out of range (%.0fs / %.0fs)", bluetoothAwaySeconds, settings.bluetoothAwaySeconds),
+                    String(format: "远离后失联（%.0fs / %.0fs）", bluetoothAwaySeconds, settings.bluetoothAwaySeconds)
                 )
             } else {
                 let waitSecs = settings.mode == .bluetoothOnly
                     ? max(45.0, settings.bluetoothAwaySeconds * 2.0)
                     : max(25.0, settings.bluetoothAwaySeconds)
-                bluetoothSummaryText = String(
-                    format: "BLE sleep silence (%.0fs / %.0fs verify)",
-                    bluetoothAwaySeconds, waitSecs
+                bluetoothSummaryText = tr(
+                    String(format: "BLE sleep silence (%.0fs / %.0fs verify)", bluetoothAwaySeconds, waitSecs),
+                    String(format: "蓝牙静默休眠中（%.0fs / %.0fs 复核）", bluetoothAwaySeconds, waitSecs)
                 )
             }
 
@@ -449,7 +612,7 @@ final class PresenceController: ObservableObject {
                 && btObservedWeakSignal
                 && !isSoftBlackout
                 && !paused
-                && (!settings.restrictToSavedWifi || isWifiMatched)
+                && isWifiAllowed
                 && !SystemHelper.isScreenLocked()
                 && SystemHelper.hidIdleSeconds() >= settings.bluetoothMinHidIdleSeconds {
                 let rssiNote = bestSmoothedRssi.map { "\($0)dBm" } ?? "no-signal"
@@ -464,6 +627,8 @@ final class PresenceController: ObservableObject {
         if isSoftBlackout {
             stopBlackoutGuardTimer()
             isSoftBlackout = false
+            blackoutTriggeredByLidClose = false
+            btWentAwayDuringLidBlackout = false
             blackoutCtrl.restoreDisplays(reason: "app-exit")
         }
     }
@@ -479,23 +644,26 @@ final class PresenceController: ObservableObject {
             btObservedFarSignal = false
             btWasAwayWhileLocked = true
             cameraEmptyCount = 0
-            overallStatusText = "Bluetooth away — locking screen"
+            overallStatusText = tr("Bluetooth away — locking screen", "蓝牙离席，已触发锁屏")
             onMenuRefresh?()
             SystemHelper.lockScreen(sleepDisplay: settings.sleepDisplayOnLock, reason: reason)
         }
     }
 
-    private func enterSoftBlackout(reason: String) {
+    private func enterSoftBlackout(reason: String, intrusionGraceSeconds: TimeInterval = 0.0) {
         guard !isSoftBlackout, !SystemHelper.isScreenLocked() else { return }
         let now = Date()
         isSoftBlackout = true
         softBlackoutStartedAt = now
+        blackoutIntrusionGraceUntil = now.addingTimeInterval(intrusionGraceSeconds)
         lastBlackoutHidIdle = SystemHelper.hidIdleSeconds()
         lastBlackoutReassertAt = now
         btObservedWeakSignal = false
         btObservedFarSignal = false
         cameraEmptyCount = 0
-        overallStatusText = "Soft blackout active (hard lock in \(Int(settings.softBlackoutMinutes))m)"
+        overallStatusText = (reason == "lid-closed")
+            ? tr("Lid-closed blackout active (hard lock in \(Int(settings.softBlackoutMinutes))m)", "合盖软黑屏保护中（\(Int(settings.softBlackoutMinutes)) 分钟后真锁屏）")
+            : tr("Soft blackout active (hard lock in \(Int(settings.softBlackoutMinutes))m)", "软黑屏保护中（\(Int(settings.softBlackoutMinutes)) 分钟后真锁屏）")
         blackoutCtrl.engageBlackout(reason: reason)
         startBlackoutGuardTimer()
         onMenuRefresh?()
@@ -506,11 +674,15 @@ final class PresenceController: ObservableObject {
         stopBlackoutGuardTimer()
         isSoftBlackout = false
         softBlackoutStartedAt = nil
+        blackoutTriggeredByLidClose = false
+        btWentAwayDuringLidBlackout = false
         lastPresentAt = Date()
         lastBtNearAt = Date()
         cameraEmptyCount = 0
         blackoutCtrl.restoreDisplays(reason: "owner-return(\(deviceName) \(rssiLabel))")
-        overallStatusText = "Bluetooth returned — displays restored"
+        overallStatusText = (deviceName == "lid-open")
+            ? tr("Lid opened with owner nearby — displays restored", "已开盖且本人在场，屏幕已恢复")
+            : tr("Bluetooth returned — displays restored", "蓝牙已回到工位，已自动恢复屏幕")
         onMenuRefresh?()
     }
 
@@ -519,14 +691,16 @@ final class PresenceController: ObservableObject {
         stopBlackoutGuardTimer()
         isSoftBlackout = false
         softBlackoutStartedAt = nil
+        blackoutTriggeredByLidClose = false
+        btWentAwayDuringLidBlackout = false
         lastLockAt = Date()
         lastPresentAt = Date()
         lastBtNearAt = Date()
         btWasAwayWhileLocked = true
         cameraEmptyCount = 0
         overallStatusText = sleepDisplay
-            ? "Blackout timeout — hard locked"
-            : "Input detected while away — locked"
+            ? tr("Blackout timeout — hard locked", "软黑屏超时，已转真锁屏息屏")
+            : tr("Input detected while away — locked", "检测到外人碰键鼠，已拉起原生锁屏")
         onMenuRefresh?()
 
         // Engage macOS native Lock Screen FIRST while displays remain pitch black so the desktop
@@ -571,6 +745,8 @@ final class PresenceController: ObservableObject {
             stopBlackoutGuardTimer()
             isSoftBlackout = false
             softBlackoutStartedAt = nil
+            blackoutTriggeredByLidClose = false
+            btWentAwayDuringLidBlackout = false
             blackoutCtrl.restoreDisplays(reason: "already-locked")
             return
         }
@@ -578,14 +754,19 @@ final class PresenceController: ObservableObject {
         let now = Date()
         let curIdle = SystemHelper.hidIdleSeconds()
 
-        // Intrusion lock trap: any keyboard/mouse input while owner's Bluetooth is still away
+        // Intrusion lock trap: any keyboard/mouse input during soft blackout (after any brief lid-close grace)
         // immediately raises the native macOS Lock Screen without exposing the desktop.
-        let inputDetected = (curIdle < 1.5) || (curIdle + 0.5 < lastBlackoutHidIdle)
-        lastBlackoutHidIdle = curIdle
-        if inputDetected {
-            Logger.shared.log(String(format: "[BLACKOUT] HID input detected while Bluetooth away (idle=%.2fs); escalating to native lock screen", curIdle))
-            escalateSoftBlackoutToNativeLock(reason: "blackout-intrusion-input", sleepDisplay: false)
-            return
+        if now >= blackoutIntrusionGraceUntil {
+            let sinceGrace = now.timeIntervalSince(blackoutIntrusionGraceUntil)
+            let inputDetected = (curIdle < min(1.5, sinceGrace)) || (curIdle + 0.5 < lastBlackoutHidIdle)
+            lastBlackoutHidIdle = curIdle
+            if inputDetected {
+                Logger.shared.log(String(format: "[BLACKOUT] HID input detected while protected (idle=%.2fs); escalating to native lock screen", curIdle))
+                escalateSoftBlackoutToNativeLock(reason: "blackout-intrusion-input", sleepDisplay: false)
+                return
+            }
+        } else {
+            lastBlackoutHidIdle = curIdle
         }
 
         let elapsed = softBlackoutStartedAt.map { now.timeIntervalSince($0) } ?? 0
@@ -631,7 +812,7 @@ final class PresenceController: ObservableObject {
         btSilenceVerifyInFlight = true
         let bypassTag = furtherDropBypass && sincePresent < 30.0 ? ", cooldown-break" : ""
         Logger.shared.log("[BT+CAMERA] Fast confirm #1 triggered (\(reasonTag), \(rssiNote)\(bypassTag))")
-        overallStatusText = "Bluetooth drop — verifying via camera..."
+        overallStatusText = tr("Bluetooth drop — verifying via camera...", "蓝牙衰减，摄像头快速确认中...")
         onMenuRefresh?()
 
         detector.checkPresence { [weak self] firstResult in
@@ -648,8 +829,8 @@ final class PresenceController: ObservableObject {
                     self.bluetoothAwaySeconds = 0
                     self.btObservedFarSignal = false
                     Logger.shared.log("[BT+CAMERA] Fast confirm #1 PRESENT (\(detail)); suppressing lock (30s cooldown, baseRssi=\(self.lastBtVerifyPresentRssi.map { "\($0)dBm" } ?? "none"))")
-                    self.cameraStatusText = "Present (\(detail)) — 30s cooldown"
-                    self.overallStatusText = "Weak BT · Person present"
+                    self.cameraStatusText = self.tr("Present (\(detail)) — 30s cooldown", "蓝牙衰减复核有人（\(detail)），30s 冷却")
+                    self.overallStatusText = self.tr("Weak BT · Person present", "蓝牙偏弱 · 摄像头确认有人")
                     self.onMenuRefresh?()
 
                 case .absent:
@@ -660,12 +841,12 @@ final class PresenceController: ObservableObject {
                         self.btSilenceVerifyInFlight = false
                         if !self.paused
                             && !self.isSoftBlackout
-                            && (!self.settings.restrictToSavedWifi || self.isWifiMatched)
+                            && self.isWifiAllowed
                             && self.bluetoothIsNearby == false
                             && !SystemHelper.isScreenLocked()
                             && SystemHelper.hidIdleSeconds() >= self.settings.bluetoothMinHidIdleSeconds {
                             Logger.shared.log("[BT+CAMERA] Fast confirm #1 ABSENT with deep BT drop (\(rssiNote)); engaging soft blackout immediately")
-                            self.cameraStatusText = "Deep BT drop + absent — blackout engaged"
+                            self.cameraStatusText = self.tr("Deep BT drop + absent — blackout engaged", "蓝牙大幅衰减 + 无人，已秒黑屏")
                             self.handleBluetoothAwayAction(reason: "\(reasonTag)+camera-1x-absent(\(rssiNote))")
                         } else {
                             Logger.shared.log("[BT+CAMERA] Fast confirm #1 action cancelled (state changed during capture)")
@@ -676,14 +857,20 @@ final class PresenceController: ObservableObject {
 
                     let confirmGap: TimeInterval = self.settings.softBlackoutBeforeLock ? 1.0 : 1.5
                     Logger.shared.log(String(format: "[BT+CAMERA] Fast confirm #1 ABSENT; re-checking in %.1fs...", confirmGap))
-                    self.cameraStatusText = String(format: "Empty #1 — confirming in %.1fs...", confirmGap)
-                    self.overallStatusText = String(format: "Nobody detected — confirming in %.1fs...", confirmGap)
+                    self.cameraStatusText = self.tr(
+                        String(format: "Empty #1 — confirming in %.1fs...", confirmGap),
+                        String(format: "第 1 次无人，%.1fs 后二次确认...", confirmGap)
+                    )
+                    self.overallStatusText = self.tr(
+                        String(format: "Nobody detected — confirming in %.1fs...", confirmGap),
+                        String(format: "未检测到人，%.1fs 后二次确认...", confirmGap)
+                    )
                     self.onMenuRefresh?()
 
                     DispatchQueue.main.asyncAfter(deadline: .now() + confirmGap) { [weak self] in
                         guard let self else { return }
                         if self.paused
-                            || (self.settings.restrictToSavedWifi && !self.isWifiMatched)
+                            || !self.isWifiAllowed
                             || SystemHelper.isScreenLocked()
                             || SystemHelper.hidIdleSeconds() < self.settings.bluetoothMinHidIdleSeconds
                             || self.bluetoothIsNearby == true {
@@ -706,19 +893,19 @@ final class PresenceController: ObservableObject {
                                     self.bluetoothAwaySeconds = 0
                                     self.btObservedFarSignal = false
                                     Logger.shared.log("[BT+CAMERA] Fast confirm #2 PRESENT (\(detail)); cancelling lock (30s cooldown, baseRssi=\(self.lastBtVerifyPresentRssi.map { "\($0)dBm" } ?? "none"))")
-                                    self.cameraStatusText = "Confirm #2 present (\(detail)) — 30s cooldown"
-                                    self.overallStatusText = "Person present — lock cancelled"
+                                    self.cameraStatusText = self.tr("Confirm #2 present (\(detail)) — 30s cooldown", "二次确认有人（\(detail)），30s 冷却")
+                                    self.overallStatusText = self.tr("Person present — lock cancelled", "摄像头确认有人，已取消锁屏")
                                 case .absent:
                                     if !self.paused
                                         && !self.isSoftBlackout
-                                        && (!self.settings.restrictToSavedWifi || self.isWifiMatched)
+                                        && self.isWifiAllowed
                                         && self.bluetoothIsNearby == false
                                         && !SystemHelper.isScreenLocked()
                                         && SystemHelper.hidIdleSeconds() >= self.settings.bluetoothMinHidIdleSeconds {
                                         Logger.shared.log("[BT+CAMERA] Fast confirm #2 ABSENT (\(rssiNote)); triggering Bluetooth away action")
                                         self.cameraStatusText = self.settings.softBlackoutBeforeLock
-                                            ? "BT drop + 2x absent — soft blackout"
-                                            : "BT drop + 2x absent — locked"
+                                            ? self.tr("BT drop + 2x absent — soft blackout", "蓝牙衰减 + 无人，已进入软黑屏")
+                                            : self.tr("BT drop + 2x absent — locked", "蓝牙衰减 + 连续 2 次无人，已锁屏")
                                         self.handleBluetoothAwayAction(reason: "\(reasonTag)+camera-2x-absent(\(rssiNote))")
                                     } else {
                                         Logger.shared.log("[BT+CAMERA] Fast confirm #2 action cancelled (state changed during capture)")
@@ -754,7 +941,7 @@ final class PresenceController: ObservableObject {
     /// - 10.0s (Eco): user actively typing/mousing with strong desk signal
     /// - 30.0s (Standby): paused or outside saved Wi-Fi networks
     private func desiredBluetoothPollInterval() -> TimeInterval {
-        if paused || (settings.restrictToSavedWifi && !isWifiMatched) {
+        if paused || !isWifiAllowed {
             return 30.0
         }
         if isSoftBlackout {
@@ -783,6 +970,9 @@ final class PresenceController: ObservableObject {
         refreshWifi(force: false)
         isScreenLocked = SystemHelper.isScreenLocked()
         hidIdleSeconds = SystemHelper.hidIdleSeconds()
+        let lidClosed = SystemHelper.isLidClosed()
+        let prevLidClosed = lastLidClosed
+        lastLidClosed = lidClosed
 
         if settings.mode != .cameraOnly {
             let pollInterval = desiredBluetoothPollInterval()
@@ -791,40 +981,83 @@ final class PresenceController: ObservableObject {
             evaluateBluetoothPresence()
         }
 
+        if !isSoftBlackout && !isScreenLocked && !lidClosed {
+            blackoutCtrl.cacheCurrentBuiltinBrightness()
+        }
+
         if paused {
             if isSoftBlackout {
                 stopBlackoutGuardTimer()
                 isSoftBlackout = false
                 softBlackoutStartedAt = nil
+                blackoutTriggeredByLidClose = false
+                btWentAwayDuringLidBlackout = false
                 blackoutCtrl.restoreDisplays(reason: "paused")
             }
-            overallStatusText = "Paused"
+            overallStatusText = tr("Paused", "已暂停")
             onMenuRefresh?()
             return
         }
 
-        if settings.restrictToSavedWifi && !isWifiMatched {
+        if !isWifiAllowed {
             if isSoftBlackout {
                 stopBlackoutGuardTimer()
                 isSoftBlackout = false
                 softBlackoutStartedAt = nil
-                blackoutCtrl.restoreDisplays(reason: "left-saved-wifi")
+                blackoutTriggeredByLidClose = false
+                btWentAwayDuringLidBlackout = false
+                blackoutCtrl.restoreDisplays(reason: "wifi-policy-standby")
             }
             lastPresentAt = Date()
             lastBtNearAt = Date()
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
-            overallStatusText = settings.savedWifiProfiles.isEmpty
-                ? "Standby (add an office Wi-Fi profile first)"
-                : "Standby (outside saved Wi-Fi)"
+            overallStatusText = wifiRuleReason
             onMenuRefresh?()
             return
+        }
+
+        // Lid-open edge: restore lid-triggered soft blackout when owner's Bluetooth is nearby
+        if prevLidClosed == true && lidClosed == false {
+            Logger.shared.log("[LID] Laptop lid opened")
+            if isSoftBlackout && blackoutTriggeredByLidClose {
+                let btEnabledForLid = settings.mode != .cameraOnly && !settings.selectedBluetoothKeys.isEmpty
+                if !btEnabledForLid || bluetoothIsNearby == true {
+                    let rssiLabel = bestSelectedRssi.map { "\($0)dBm" } ?? "nearby"
+                    exitSoftBlackoutForOwnerReturn(deviceName: "lid-open", rssiLabel: rssiLabel)
+                    // Built-in display may take ~0.5s to come back online after lid open; re-apply saved brightness
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self, !self.isSoftBlackout, !SystemHelper.isScreenLocked() else { return }
+                        self.blackoutCtrl.restoreDisplays(reason: "lid-open-reconfirm")
+                    }
+                } else {
+                    Logger.shared.log("[LID] Lid opened while companion Bluetooth is away; keeping soft blackout active")
+                }
+            }
+        }
+
+        // Lid-close edge: immediately engage soft blackout once to protect external displays in clamshell mode
+        if prevLidClosed == false && lidClosed == true {
+            Logger.shared.log("[LID] Laptop lid closed")
+            if settings.blackoutOnLidClose && !isSoftBlackout && !isScreenLocked {
+                blackoutTriggeredByLidClose = true
+                btWentAwayDuringLidBlackout = (bluetoothIsNearby == false)
+                enterSoftBlackout(reason: "lid-closed", intrusionGraceSeconds: 2.0)
+                // Reassert blackout after macOS clamshell display reconfiguration (~0.8s & ~1.8s)
+                for delay in [0.8, 1.8] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.isSoftBlackout else { return }
+                        self.blackoutCtrl.reassertBlackout()
+                    }
+                }
+                return
+            }
         }
 
         if isSoftBlackout {
             let elapsed = softBlackoutStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             let remainMin = max(0, Int(ceil((settings.softBlackoutMinutes * 60.0 - elapsed) / 60.0)))
-            overallStatusText = "Soft blackout active (hard lock in ~\(remainMin)m)"
+            overallStatusText = tr("Soft blackout active (hard lock in ~\(remainMin)m)", "软黑屏保护中（约 \(remainMin) 分钟后转真锁屏）")
             onMenuRefresh?()
             return
         }
@@ -834,7 +1067,7 @@ final class PresenceController: ObservableObject {
             lastBtNearAt = Date()
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
-            overallStatusText = "Screen locked"
+            overallStatusText = tr("Screen locked", "屏幕已锁定")
 
             // Approach auto-wake: safely light up the lock screen for Touch ID when returning nearby
             let btEnabledLocked = settings.mode != .cameraOnly && !settings.selectedBluetoothKeys.isEmpty
@@ -922,12 +1155,12 @@ final class PresenceController: ObservableObject {
 
         if settings.mode == .bluetoothOnly {
             if settings.selectedBluetoothKeys.isEmpty {
-                overallStatusText = "Select at least one Bluetooth device"
+                overallStatusText = tr("Select at least one Bluetooth device", "请先勾选至少一个随身蓝牙设备")
             } else if bluetoothIsNearby == true {
-                overallStatusText = "Bluetooth nearby (camera disabled)"
+                overallStatusText = tr("Bluetooth nearby (camera disabled)", "蓝牙在附近（不调用摄像头）")
             } else {
                 let remain = max(0, Int(ceil(settings.bluetoothAwaySeconds - bluetoothAwaySeconds)))
-                overallStatusText = "Bluetooth away — locking in \(remain)s"
+                overallStatusText = tr("Bluetooth away — locking in \(remain)s", "蓝牙远离中（\(remain)s 后触发）")
             }
             onMenuRefresh?()
             return
@@ -945,10 +1178,10 @@ final class PresenceController: ObservableObject {
             if lastHid > lastPresentAt { lastPresentAt = lastHid }
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
-            cameraStatusText = "Idle (keyboard/mouse active)"
+            cameraStatusText = tr("Idle (keyboard/mouse active)", "待机（键鼠活跃）")
             overallStatusText = (btEnabled && bluetoothIsNearby == true)
-                ? "Active · Bluetooth nearby"
-                : "Active (keyboard/mouse)"
+                ? tr("Active · Bluetooth nearby", "使用中 · 蓝牙在附近")
+                : tr("Active (keyboard/mouse)", "使用中（键鼠活跃）")
             onMenuRefresh?()
             return
         }
@@ -958,8 +1191,8 @@ final class PresenceController: ObservableObject {
             lastPresentAt = now
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
-            cameraStatusText = "Idle (Bluetooth nearby)"
-            overallStatusText = "Bluetooth nearby (Dual Confirm)"
+            cameraStatusText = tr("Idle (Bluetooth nearby)", "待机（蓝牙在附近）")
+            overallStatusText = tr("Bluetooth nearby (Dual Confirm)", "蓝牙在附近（双重确认）")
             onMenuRefresh?()
             return
         }
@@ -968,7 +1201,7 @@ final class PresenceController: ObservableObject {
             if cameraEmptyCount > 0 {
                 cameraAbsentSeconds = now.timeIntervalSince(lastPresentAt)
                 let remain = max(0, Int(ceil(settings.cameraAbsentSeconds - cameraAbsentSeconds)))
-                overallStatusText = "Nobody detected — locking in \(remain)s"
+                overallStatusText = tr("Nobody detected — locking in \(remain)s", "未检测到人（\(remain)s 后锁屏）")
             }
             onMenuRefresh?()
             return
@@ -976,7 +1209,7 @@ final class PresenceController: ObservableObject {
         lastCameraCheckAt = now
 
         guard cameraAuthorized else {
-            overallStatusText = "Waiting for Camera permission"
+            overallStatusText = tr("Waiting for Camera permission", "等待摄像头权限")
             onMenuRefresh?()
             return
         }
@@ -989,7 +1222,7 @@ final class PresenceController: ObservableObject {
     }
 
     private func handleCameraResult(_ result: PresenceCheckResult) {
-        if paused || isSoftBlackout || (settings.restrictToSavedWifi && !isWifiMatched) {
+        if paused || isSoftBlackout || !isWifiAllowed {
             return
         }
         let now = Date()
@@ -998,8 +1231,8 @@ final class PresenceController: ObservableObject {
             lastPresentAt = now.addingTimeInterval(-hidIdleSeconds)
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
-            cameraStatusText = "Idle (keyboard/mouse active)"
-            overallStatusText = "Active (keyboard/mouse)"
+            cameraStatusText = tr("Idle (keyboard/mouse active)", "待机（键鼠活跃）")
+            overallStatusText = tr("Active (keyboard/mouse)", "使用中（键鼠活跃）")
             onMenuRefresh?()
             return
         }
@@ -1010,8 +1243,8 @@ final class PresenceController: ObservableObject {
             cameraEmptyCount = 0
             cameraAbsentSeconds = 0
             Logger.shared.log("[CAMERA] Present: \(detail)")
-            cameraStatusText = "Present (\(detail))"
-            overallStatusText = "Person detected (\(detail))"
+            cameraStatusText = tr("Present (\(detail))", "检测到有人（\(detail)）")
+            overallStatusText = tr("Person detected (\(detail))", "屏幕前有人（\(detail)）")
 
         case .absent:
             cameraEmptyCount += 1
@@ -1032,8 +1265,8 @@ final class PresenceController: ObservableObject {
                 return
             }
             let remain = max(0, Int(ceil(settings.cameraAbsentSeconds - cameraAbsentSeconds)))
-            cameraStatusText = "Nobody detected (check #\(cameraEmptyCount))"
-            overallStatusText = "Nobody detected — locking in \(remain)s"
+            cameraStatusText = tr("Nobody detected (check #\(cameraEmptyCount))", "未检测到人（第 \(cameraEmptyCount) 次）")
+            overallStatusText = tr("Nobody detected — locking in \(remain)s", "未检测到人（\(remain)s 后锁屏）")
 
             let camReady = cameraAbsentSeconds >= settings.cameraAbsentSeconds
                 && cameraEmptyCount >= settings.cameraRequiredEmptyChecks
@@ -1058,7 +1291,7 @@ final class PresenceController: ObservableObject {
                     if bluetoothIsNearby == false {
                         btWasAwayWhileLocked = true
                     }
-                    overallStatusText = "Absence timeout — locking screen"
+                    overallStatusText = tr("Absence timeout — locking screen", "无人超时，已触发锁屏")
                     SystemHelper.lockScreen(
                         sleepDisplay: settings.sleepDisplayOnLock,
                         reason: "camera-absent(\(Int(cameraAbsentSeconds))s)"
@@ -1068,11 +1301,11 @@ final class PresenceController: ObservableObject {
 
         case .skipped(let reason):
             Logger.shared.log("[CAMERA] Skipped: \(reason)")
-            cameraStatusText = "Skipped (\(reason))"
+            cameraStatusText = tr("Skipped (\(reason))", "跳过（\(reason)）")
 
         case .unauthorized:
             cameraAuthorized = false
-            cameraStatusText = "Camera permission required"
+            cameraStatusText = tr("Camera permission required", "未授权摄像头权限")
         }
         onMenuRefresh?()
     }
