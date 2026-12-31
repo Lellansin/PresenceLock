@@ -20,7 +20,10 @@ swiftc -O \
   -framework Combine \
   -framework CoreBluetooth \
   -framework CoreGraphics \
+  -framework CoreLocation \
   -framework CoreMediaIO \
+  -framework CoreWLAN \
+  -framework IOKit \
   -framework SwiftUI \
   -framework Vision \
   "$ROOT_DIR"/Sources/PresenceLock/*.swift \

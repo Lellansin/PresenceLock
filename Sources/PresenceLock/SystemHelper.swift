@@ -1,6 +1,39 @@
+import AppKit
 import CoreGraphics
+import CoreLocation
+import CoreWLAN
 import Darwin
 import Foundation
+import IOKit
+
+/// Optional helper that requests Location Services only when the user opts into exact SSID matching.
+final class LocationAuthorizer: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    var onStatusChange: ((CLAuthorizationStatus) -> Void)?
+
+    override init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    var isAuthorized: Bool {
+        let s = manager.authorizationStatus
+        return s == .authorizedAlways || s == .authorized
+    }
+
+    func requestAccess() {
+        NSApp.activate(ignoringOtherApps: true)
+        manager.requestAlwaysAuthorization()
+        manager.startUpdatingLocation()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.manager.stopUpdatingLocation()
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        onStatusChange?(manager.authorizationStatus)
+    }
+}
 
 /// Low-level macOS system helpers for HID idle time, screen lock state,
 /// Wi-Fi fingerprinting, and lock + forced display sleep execution.
@@ -31,8 +64,26 @@ enum SystemHelper {
         return false
     }
 
-    /// Reads the current Wi-Fi interface fingerprint via `ipconfig getsummary`.
+    /// Returns true if the MacBook lid is currently closed (`AppleClamshellState == true`).
+    static func isLidClosed() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return false
+        }
+        return (prop as? Bool) ?? false
+    }
+
+    /// Reads the current Wi-Fi interface fingerprint via CoreWLAN (when authorized) + `ipconfig getsummary`.
     static func inspectWifi(interface: String = "en0") -> WifiSnapshot {
+        let cwSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid()?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/ipconfig")
         proc.arguments = ["getsummary", interface]
@@ -45,7 +96,7 @@ enum SystemHelper {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             let out = String(data: data, encoding: .utf8) ?? ""
-            return parseIpconfigSummary(out, interface: interface)
+            return parseIpconfigSummary(out, interface: interface, cwSSID: cwSSID)
         } catch {
             return WifiSnapshot(
                 interface: interface,
@@ -58,7 +109,34 @@ enum SystemHelper {
         }
     }
 
-    private static func parseIpconfigSummary(_ out: String, interface: String) -> WifiSnapshot {
+    /// Lists historical preferred Wi-Fi networks saved on this Mac via `networksetup`.
+    static func listPreferredWifiNetworks(interface: String = "en0") -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        proc.arguments = ["-listpreferredwirelessnetworks", interface]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            var seen = Set<String>()
+            var result: [String] = []
+            for rawLine in out.components(separatedBy: .newlines).dropFirst() {
+                let name = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && seen.insert(name).inserted {
+                    result.append(name)
+                }
+            }
+            return result
+        } catch {
+            return []
+        }
+    }
+
+    private static func parseIpconfigSummary(_ out: String, interface: String, cwSSID: String?) -> WifiSnapshot {
         let isWifi = out.range(of: #"InterfaceType\s*:\s*WiFi\b"#, options: .regularExpression) != nil
         let linkUp = out.range(of: #"LinkStatusActive\s*:\s*TRUE\b"#, options: .regularExpression) != nil
         guard isWifi && linkUp else {
@@ -74,9 +152,10 @@ enum SystemHelper {
 
         let rawSSID = firstCapture(in: out, pattern: #"SSID\s*:\s*(.+)"#)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let ssid: String? = (rawSSID == nil || rawSSID == "<redacted>" || rawSSID?.isEmpty == true)
+        let ipconfigSSID: String? = (rawSSID == nil || rawSSID == "<redacted>" || rawSSID?.isEmpty == true)
             ? nil
             : rawSSID
+        let ssid: String? = (cwSSID?.isEmpty == false && cwSSID != "<redacted>") ? cwSSID : ipconfigSSID
 
         let security = firstCapture(in: out, pattern: #"Security\s*:\s*(\S+)"#) ?? ""
 

@@ -26,5 +26,7 @@
 	<string>PresenceLock uses the built-in Mac camera strictly in memory via Apple Vision to verify whether someone is in front of the screen. No images are ever saved or transmitted.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>PresenceLock monitors nearby Bluetooth signal strength (RSSI) locally to lock your Mac automatically when you walk away with your companion device.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>PresenceLock optionally reads the active Wi-Fi network name (SSID) locally to match your selected Wi-Fi allowlist or exclusion rules. No location data is ever stored or transmitted.</string>
 </dict>
 </plist>
