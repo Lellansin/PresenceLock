@@ -145,7 +145,7 @@ final class PresenceController: ObservableObject {
     }
 
     private func refreshLocalizedState() {
-        refreshWifi(force: true)
+        refreshWifi(force: true, logIfForced: false)
         evaluateBluetoothPresence()
         if paused {
             overallStatusText = tr("Paused", "已暂停")
@@ -207,16 +207,17 @@ final class PresenceController: ObservableObject {
         }
     }
 
-    func refreshWifi(force: Bool = false) {
+    func refreshWifi(force: Bool = false, logIfForced: Bool = true) {
         let now = Date()
         if !force && now.timeIntervalSince(lastWifiCheck) < 15.0 { return }
         lastWifiCheck = now
 
         let snapshot = SystemHelper.inspectWifi(interface: settings.wifiInterface)
-        let (allowed, displayName, reason) = evaluateWifiPolicy(snapshot)
-        if allowed != isWifiAllowed || displayName != wifiDisplayName || force {
+        let (allowed, displayName, reason, logReason) = evaluateWifiPolicy(snapshot)
+        let changed = allowed != isWifiAllowed || snapshot.displaySummary != currentWifi.displaySummary
+        if changed || (force && logIfForced) {
             Logger.shared.log(
-                "[WIFI] active=\(snapshot.isWifiActive) summary=\(snapshot.displaySummary) allowed=\(allowed) policy=\(settings.wifiPolicy.rawValue) reason=\(reason)"
+                "[WIFI] active=\(snapshot.isWifiActive) summary=\(snapshot.displaySummary) allowed=\(allowed) policy=\(settings.wifiPolicy.rawValue) reason=\(logReason)"
             )
         }
         currentWifi = snapshot
@@ -225,37 +226,47 @@ final class PresenceController: ObservableObject {
         wifiRuleReason = reason
     }
 
-    private func evaluateWifiPolicy(_ snapshot: WifiSnapshot) -> (Bool, String, String) {
+    private func evaluateWifiPolicy(_ snapshot: WifiSnapshot) -> (Bool, String, String, String) {
         let matchedProfile = settings.savedWifiProfiles.first { snapshot.matches($0) }
         let activeName = matchedProfile?.label ?? snapshot.displaySummary
 
         switch settings.wifiPolicy {
         case .allNetworks:
             if !snapshot.isWifiActive && settings.pauseWhenNoWifi {
-                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby while offline", "断网自动待机"))
+                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby while offline", "断网自动待机"), "offline-standby")
             }
-            return (true, activeName, snapshot.isWifiActive ? tr("Active on all networks", "所有网络模式 · 已生效") : tr("Offline protection active", "离线保护中"))
+            return (
+                true,
+                activeName,
+                snapshot.isWifiActive ? tr("Active on all networks", "所有网络模式 · 已生效") : tr("Offline protection active", "离线保护中"),
+                snapshot.isWifiActive ? "all-networks" : "offline-protected"
+            )
 
         case .allowSelected:
             if !snapshot.isWifiActive {
-                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby (Wi-Fi disconnected)", "未连接 Wi-Fi，自动待机"))
+                return (false, tr("Wi-Fi inactive", "未连接 Wi-Fi"), tr("Standby (Wi-Fi disconnected)", "未连接 Wi-Fi，自动待机"), "offline-standby")
             }
             if settings.savedWifiProfiles.isEmpty {
-                return (false, activeName, tr("Select at least one Wi-Fi network", "请先勾选生效 Wi-Fi"))
+                return (false, activeName, tr("Select at least one Wi-Fi network", "请先勾选生效 Wi-Fi"), "allowlist-empty")
             }
             if let hit = matchedProfile {
-                return (true, hit.label, tr("Matched allowlisted Wi-Fi", "已命中生效 Wi-Fi"))
+                return (true, hit.label, tr("Matched allowlisted Wi-Fi", "已命中生效 Wi-Fi"), "matched-allowlist")
             }
-            return (false, activeName, tr("Standby (outside selected Wi-Fi)", "不在生效 Wi-Fi 列表，已待机"))
+            return (false, activeName, tr("Standby (outside selected Wi-Fi)", "不在生效 Wi-Fi 列表，已待机"), "outside-allowlist")
 
         case .excludeSelected:
             if !snapshot.isWifiActive {
-                return (!settings.pauseWhenNoWifi, tr("Wi-Fi inactive", "未连接 Wi-Fi"), settings.pauseWhenNoWifi ? tr("Standby while offline", "断网自动待机") : tr("Offline protection active", "离线保护中"))
+                return (
+                    !settings.pauseWhenNoWifi,
+                    tr("Wi-Fi inactive", "未连接 Wi-Fi"),
+                    settings.pauseWhenNoWifi ? tr("Standby while offline", "断网自动待机") : tr("Offline protection active", "离线保护中"),
+                    settings.pauseWhenNoWifi ? "offline-standby" : "offline-protected"
+                )
             }
             if let excluded = matchedProfile {
-                return (false, excluded.label, tr("Standby (trusted Wi-Fi excluded)", "命中安全 Wi-Fi，自动待机"))
+                return (false, excluded.label, tr("Standby (trusted Wi-Fi excluded)", "命中安全 Wi-Fi，自动待机"), "excluded-safe-wifi")
             }
-            return (true, activeName, tr("Protected (not excluded)", "非排除网络 · 已生效"))
+            return (true, activeName, tr("Protected (not excluded)", "非排除网络 · 已生效"), "not-excluded")
         }
     }
 
@@ -405,7 +416,7 @@ final class PresenceController: ObservableObject {
         btObservedWeakSignal = false
         btObservedFarSignal = false
         btRssiSamples.removeAll()
-        let (allowed, displayName, reason) = evaluateWifiPolicy(currentWifi)
+        let (allowed, displayName, reason, _) = evaluateWifiPolicy(currentWifi)
         isWifiAllowed = allowed
         wifiDisplayName = displayName
         wifiRuleReason = reason

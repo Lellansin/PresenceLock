@@ -15,6 +15,13 @@ enum AppLanguage: String, CaseIterable, Codable, Identifiable {
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .en: return "EN"
+        case .zhHans: return "中文"
+        }
+    }
+
     /// Detects initial language once from macOS preferred languages, defaulting to English.
     static func detectSystemDefault() -> AppLanguage {
         if let first = Locale.preferredLanguages.first?.lowercased(), first.hasPrefix("zh") {

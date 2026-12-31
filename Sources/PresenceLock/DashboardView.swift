@@ -15,7 +15,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
         case .overview: return lang.text("Overview", "概览")
         case .sensors: return lang.text("Sensors", "蓝牙与镜头")
         case .network: return lang.text("Network", "网络规则")
-        case .protection: return lang.text("Protection", "防窥与偏好")
+        case .protection: return lang.text("Protection", "防窥保护")
         case .activity: return lang.text("Activity", "运行日志")
         }
     }
@@ -161,9 +161,11 @@ struct DashboardView: View {
             Spacer()
 
             VStack(spacing: 8) {
+                languageTogglePill
+
                 Divider()
                     .opacity(0.5)
-                    .padding(.bottom, 4)
+                    .padding(.vertical, 2)
 
                 Button {
                     controller.togglePause()
@@ -198,6 +200,41 @@ struct DashboardView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 14)
         }
+    }
+
+    private var languageTogglePill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "globe")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.secondary)
+
+            HStack(spacing: 2) {
+                ForEach(AppLanguage.allCases) { option in
+                    let isSelected = (lang == option)
+                    Button {
+                        controller.settings.language = option
+                    } label: {
+                        Text(option.shortLabel)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .foregroundColor(isSelected ? .primary : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(isSelected ? Color(NSColor.controlBackgroundColor) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+            )
+        }
+        .help(t("Switch interface language (English / 简体中文)", "切换界面语言（English / 简体中文）"))
     }
 
     private func sidebarItem(_ tab: DashboardTab) -> some View {
@@ -1228,29 +1265,6 @@ struct DashboardView: View {
                     ),
                     isOn: $controller.settings.wakeDisplayOnApproach
                 )
-            }
-
-            sectionCard(title: t("Language / 语言", "语言设置 / Language")) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Interface Language", "界面显示语言"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(t("Auto-detected on first launch; switch anytime", "首次启动按系统语言自动初始化，可随时手动切换"))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Picker(t("Language", "语言"), selection: $controller.settings.language) {
-                        ForEach(AppLanguage.allCases) { option in
-                            Text(option.displayName).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 170)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
             }
         }
     }
