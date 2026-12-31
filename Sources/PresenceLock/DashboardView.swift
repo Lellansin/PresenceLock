@@ -91,23 +91,32 @@ struct DashboardView: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch selectedTab {
-                    case .overview:
-                        overviewPage
-                    case .sensors:
-                        sensorsPage
-                    case .network:
-                        networkPage
-                    case .protection:
-                        protectionPage
-                    case .activity:
-                        activityPage
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        switch selectedTab {
+                        case .overview:
+                            overviewPage
+                        case .sensors:
+                            sensorsPage
+                        case .network:
+                            networkPage
+                        case .protection:
+                            protectionPage
+                        case .activity:
+                            activityPage
+                        }
                     }
+                    .padding(22)
+                    .padding(.bottom, selectedTab == .overview ? 28 : 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(22)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if selectedTab == .overview {
+                    languageTogglePill
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 14)
+                }
             }
             .background(Color(NSColor.windowBackgroundColor))
         }
@@ -470,12 +479,6 @@ struct DashboardView: View {
                     }
                 }
             }
-
-            HStack {
-                Spacer()
-                languageTogglePill
-            }
-            .padding(.top, 2)
         }
     }
 
